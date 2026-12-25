@@ -83,6 +83,18 @@ your antivirus may warn about it or block it. Leave your antivirus on. If you ar
 files, don't run them, or [build them yourself](mod/README.md#build). Matches are not encrypted. See
 [Safety](mod/README.md#safety) for the details.
 
+VirusTotal results for v0.3.0 on 25 December 2026:
+
+| File | Flagged by |
+|---|---|
+| [PegglePvP.zip](https://www.virustotal.com/gui/file/4109402f00404107026240628fd20a84d9ab12d34dc1af040d143c90dedba91b) | 10 of 68 |
+| [PeggleLauncher.exe](https://www.virustotal.com/gui/file/322b72775ac48b0d55f511ec15199868a2bca7aea8ee54edd4befcf94d4b350d) (in the zip) | 6 of 70, including Microsoft |
+| [PegglePvP.dll](https://www.virustotal.com/gui/file/6d682e9471859063a7b920f7ebf6f5a54b9c90109d997b20afaa65371216bb4a) (in the zip) | 12 of 68 |
+| [PeggleBorderless.zip](https://www.virustotal.com/gui/file/925ab2762403a91d44552d301d6971252a7a1cfc6d327f9e0bfe73a99ae95d11) | 0 of 66 |
+
+We think these are false alarms: rebuilding the release from this source gave the same programs, apart
+from build timestamps and a tag the compiler adds. The scanners don't say what they object to.
+
 ## What comes next
 
 The plan is to make Peggle's own turn-based Duel playable online and use that as the main mode. A map
