@@ -2,7 +2,7 @@
 
 Two modes to start with: **1v1** and **co-op**. The host picks the mode in the F8 menu, and both players get the same level with the same pegs.
 
-Nothing here has been played yet. Numbers marked *(tune)* are starting guesses.
+This is the design the two modes were built from. Both have been played between two PCs. Best of 3 and 5 are not built: every match is a single level. Numbers marked *(tune)* are starting guesses.
 
 **Decided:** 1v1 attacks are on by default. The first co-op version is linked boards, with both players shooting at the same time.
 
@@ -34,7 +34,7 @@ Same board, same 10 balls, your own copy each. The first to clear all the orange
 
 | Option | Fun | Cost and risk |
 |---|---|---|
-| **A. Linked boards:** you both shoot whenever you like, and a peg one of you clears disappears for both | Lively, no waiting. You share out the board and rescue each other | **Lowest.** Only results are sent, so the two PCs never have to agree on ball physics |
+| **A. Linked boards:** you both shoot whenever you like, and a peg one of you clears disappears for both | Lively, no waiting. You share out the board and the balls | **Lowest.** Only results are sent, so the two PCs never have to agree on ball physics |
 | **B. One board, taking turns:** you watch each other's shots | Best for drama, but half the time is spent waiting | **Medium to high.** The shot has to play out identically on both PCs |
 | **C. Split board:** each player clears a half | Weakest. Close to playing alone | Medium. Balls bounce across the middle, so the halves need extra rules |
 
@@ -46,27 +46,28 @@ You and your friend can test it without the mod: save a replay of a long, bouncy
 
 ### How linked co-op plays
 
-**Goal:** clear all 25 orange pegs together before you both run out of balls.
+**Goal:** clear all 25 orange pegs together before the shared balls run out.
 
-- **Balls:** 6 each *(tune)*. That makes 12 shots between you, the same number the recorded solo win took.
+- **Balls:** one pool for the team, starting at 12 *(tune)*, the number the recorded solo win took. Either player's shot takes one ball from it, and any free ball either of you earns goes back in. Peggle's own ball counter shows the pool, so it also goes down when your partner shoots.
 - **Turns:** none. You both shoot at your own pace.
 - **Clearing pegs:** when your partner's shot ends, the pegs they hit vanish from your board too. If your ball is still moving, they vanish once your shot is over.
-- **Passing a ball:** press **F7** between shots to give your partner one of yours. You must keep at least one.
-- **Rescue:** a player with no balls isn't out. One passed ball puts them back in.
+- **No balls left:** shooting is locked, but the level goes on while a ball is still moving, because it may earn a free one.
+- **The last ball:** if you both shoot it at almost the same moment, both shots count. The pool shows 0, and the next free ball pays for the extra shot.
+- **A partner who leaves:** you play on alone with every ball that is left, including the one they had in play.
 - **Green pegs:** whoever hits one gets the power, and it's gone for both. Decide who should take it.
 - **Score:** one team score, both players added together.
 
-**What you see:** your own board with your partner's pegs disappearing from it, plus a small panel with their name, balls left, last shot and the team score. A notice appears when they clear pegs, pass a ball or run out.
+**What you see:** your own board with your partner's pegs disappearing from it, their moving balls in their color, plus a small panel with the shared balls, the orange pegs left, whether your partner is shooting and how many pegs their last shot cleared. The mod also counts how many shots each of you took. A notice appears when they clear pegs or win a free ball.
 
-**Telling players apart (both modes):** the host is player 1 and the joiner is player 2. Each has a name and a fixed color, yellow for player 1 and pink for player 2, so neither is mistaken for a peg color. The color is used for the name, panel border and notices. In co-op, pegs your partner cleared flash in their color before they vanish, and their aim line uses it too once that is added.
+**Telling players apart (both modes):** the host is player 1 and the joiner is player 2. Each has a name and a fixed color, yellow for player 1 and pink for player 2, so neither is mistaken for a peg color. The color is used for the name, panel border and notices. In co-op, pegs your partner cleared flash in their color before they vanish, and their moving balls are drawn on your board in it. Their aim line uses it too once that is added.
 
 **Win:** the last orange peg is gone, whoever hit it. Whoever hits it gets the Fever finish, and both see the team result.
 
-**Lose:** both players are out of balls with orange pegs left.
+**Lose:** the pool is empty, no ball is in play and orange pegs are left.
 
 **If someone disconnects:** the other player keeps the board as it is, receives their partner's remaining balls, and can finish alone.
 
-**Why it isn't just two people playing alone:** there is one set of pegs, so every shot changes what your partner should aim at. With only 6 balls each, you have to share out the board, avoid wasting shots on the same pegs, and decide when to give a ball away.
+**Why it isn't just two people playing alone:** there is one set of pegs, so every shot changes what your partner should aim at. With one small pool of balls, you have to share out the board, avoid wasting shots on the same pegs, and decide who takes the last one.
 
 ## Later ideas
 
@@ -86,11 +87,11 @@ You and your friend can test it without the mod: save a replay of a long, bouncy
 `pvp.h`:
 ```cpp
 enum class Mode : uint8_t { Versus = 0, Coop = 1 };
-struct Rules { Mode mode = Mode::Versus; bool attacks = true; uint8_t bestOf = 3; uint8_t balls = 10; };
+struct Rules { Mode mode = Mode::Versus; bool attacks = true; uint8_t bestOf = 1; uint8_t balls = 10; };
 ```
 - `Message` and `MatchActions` gain `Rules rules`. `MatchView` gains `rules`, `round`, `myWins` and `theirWins`.
 - `HostStart(const LevelRef&, const Rules&)`.
-- `Start` also carries the rules, round number and both win counts. Raise `kProtocolVersion` to 2, and reject unknown modes, a `bestOf` other than 1, 3 or 5, and ball counts outside 1 to 10.
+- `Start` also carries the rules. `kProtocolVersion` is 3. Unknown modes, a `bestOf` other than 1 and ball counts outside 1 to 25 (what Peggle's ball tube holds) are rejected. Best of 3 and 5 will add the round number and both win counts.
 - F8 menu, host only, in the lobby: Mode, Attacks (1v1 only) and Best of (1v1 only). `ui::Commands` gains `Rules rules`.
 
 **Reused as is:** networking, the load/Ready handshake, seeding, save protection, the end-screen hold, shot counting, the mini board and forfeits.
@@ -103,21 +104,22 @@ struct Rules { Mode mode = Mode::Versus; bool attacks = true; uint8_t bestOf = 3
 ### Co-op
 
 - **Cleared pegs need no new message.** `Board` already lists every peg by id with a `cleared` flag. Each side applies the ids that are cleared on the partner's board and not on its own. Cleared pegs never come back, so both boards end up the same whatever order messages arrive in.
-- **Check at load:** both boards must have the same number of pegs, with positions and orange pegs matching by id. Otherwise return to the lobby.
-- **New message:** `GiveBall = 13`, using `count` and `seq`.
-- **Match:** `GiveBall()`, plus `MatchActions::clearPegs` (ids) and `MatchActions::addBalls` (signed). Co-op needs its own result function: won when the combined orange count is 0, lost when both are out.
-- **Crossing messages:** a passed ball can cross with the partner's `OutOfBalls`. `OutOfBalls` should carry the number of gifts received so far in `seq`, and the giver ignores it if that is lower than the number sent.
-- **F7:** `ui::Commands::giveBall`.
+- **Check at load:** both boards must have the same number of pegs, with the same orange and green pegs by id. Otherwise both return to the lobby. Positions aren't compared, because some levels have moving pegs.
+- **The pool is counted, not assigned.** `Tally = 13` carries the sender's running totals: shots started, shots finished, free balls earned, and how many of the partner's shots it has counted. Pool = starting balls − all shots started + all free balls. Totals only go up, so repeated or late messages change nothing. The shot total is sent when the shot starts.
+- **Won:** no orange peg is left on the two boards combined.
+- **Lost:** the pool is at 0 or below, neither player has a ball in play, and the partner has confirmed counting all our shots. Without that last part, one side could give up while the partner's ball is already in the air. Each side answers every new shot, so the confirmation always arrives.
+- **Order inside a frame:** the mod reports our own shots before it reads the partner's messages. Otherwise its answer could say that no ball is in play here when one is.
 
-New `game.cpp` functions, main thread only and behind `CanModifyBoard()` unless noted:
+`coop.cpp`, main thread only:
 
 | Function | How | Status |
 |---|---|---|
-| `ClearPegs(ids)` | For each peg not yet hit: set `PegInfo+0x14` to 1, erase it from the set for its type (`0x448E60` on logic+0x358 or +0x364), then hide it with `0x4769F0(peg, 0)`, which also turns off its collision | From disassembly, never run |
-| `AddBalls(n)` | `IncNumBalls` (`0x45D880`); also used to bring 10 starting balls down to 6 | The game uses it for free balls. Whether the ball tube redraws correctly when lowering is unknown |
-| Rescue, inside `AddBalls` | From the held end state (5): add the ball, then call `BeginTurn2` (`0x44B5B0`) | A guess. **Test this first**; the co-op rules depend on it |
+| `ClearPegs(ids)` | Between shots only. For each peg not yet hit: mark it with `0x476650`, erase it from the set for its type (`0x448E60` on logic+0x358 or +0x364), light it with `0x476670`, turn off its collision at once, and let the game's own countdown (peg+0xC8) hide it | Peg sets tested offline with the game's code. How it looks has never been seen |
+| `SetSharedBalls(n)` | Writes the counter (logic+0x17C) and matches the ball tube: added balls fall in (`0x45C860`), otherwise the tube is set at once (`0x457870`) | Tested offline with the game's code for 0 to 25 balls. How it looks has never been seen |
+| Free balls | Hook on `IncNumBalls` (`0x45D880`): anything added is a free ball | Tested offline |
+| No ending without balls | Hook on `FinishTurn` (`0x46E880`), the only place that ends a level for lack of balls. It sees 4 balls when there are none, so the next turn starts as usual and shooting stays locked until the pool has a ball | Tested offline |
 
-- **Win on the partner's shot:** Peggle doesn't check for a win while waiting to shoot, so the mod must end the level when `ClearPegs` removes the last orange.
+- **Win on the partner's shot:** Peggle doesn't check for a win while waiting to shoot. The mod keeps shooting locked and shows the result over the level. If your ball is still moving at that moment, you don't get the Fever finish.
 - **Purple pegs:** each PC moves its own purple peg every turn, so they won't match. That only affects score.
 
 ### What option B would need
@@ -128,15 +130,15 @@ New `game.cpp` functions, main thread only and behind `CanModifyBoard()` unless 
 ### Testing with the practice bot
 
 - **1v1:** run the bot with attacks on and off. Check that the win count agrees on both sides, that drawn rounds replay, and that the match ends at the right number of wins.
-- **Co-op:** add `--coop`. The bot adds your cleared pegs to its board, shoots at what is left, passes a ball when you run out, and sometimes runs out itself so you can rescue it.
-- **Simulation:** extend `test_match.cpp` with random delays. Both sides must end with the same cleared pegs and the same result, passed balls must never be lost or duplicated, and no game may get stuck.
-- **The bot can't show** whether co-op is fun, whether 6 balls is right, or whether two real PCs load the same board.
+- **Co-op:** the bot follows the mode the host picks. It adds your cleared pegs to its board and shoots at what is left. Its ball is a simple simulation, and the pegs that ball touches are the ones that disappear. It stays at most one shot ahead of you (`--lead`), shoots about every 12 seconds (`--speed`), and leaves you the last ball unless you wait a long time. When the bot hosts, `--coop` and `--balls` choose the mode and the pool.
+- **Simulation:** extend `test_match.cpp` with random delays. Both sides must end with the same cleared pegs and the same result, no ball may be lost or made up, and no game may get stuck. That includes both players shooting the last ball, and a free ball earned on the final shot.
+- **The bot can't show** whether co-op is fun, whether 12 balls is right, or whether two real PCs load the same board.
 
 ### Build order
 
 1. Get the current 1v1 working in the real game.
 2. Rules in `Start`, the attack switch and best of 3.
-3. Try `ClearPegs`, `AddBalls` and the rescue in a solo game.
-4. Co-op rules and simulation, then the bot, then the F8 and F7 controls.
+3. Co-op rules and simulation, then the bot, then the mode choice in the F8 menu.
+4. Try co-op with the bot in the real game.
 5. The partner's aim line.
 6. The replay test, then decide on turn-based co-op.

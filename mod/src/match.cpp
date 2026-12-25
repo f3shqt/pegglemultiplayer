@@ -1,4 +1,5 @@
-// Match rules for the 1v1 mode. Pure logic: see the contract in pvp.h.
+// Match rules for 1v1 and co-op. Pure logic: see the contract in pvp.h.
+// Everything up to the co-op section at the end describes 1v1.
 //
 // How both sides always reach the same result: the result is a function of
 // facts each player reports about their own board (last board, "cleared all
@@ -119,13 +120,35 @@ void Resolve(MatchView& v, MatchActions& a, bool meOut, bool theyOut) {
                                                 : "Draw!");
 }
 
+// Co-op: the same pegs on both PCs. Purple is left out: each PC moves its own.
+// Positions are not compared, because some levels have moving pegs.
+bool SameLevel(const BoardState& a, const BoardState& b) {
+    if (a.pegs.empty() || a.pegs.size() != b.pegs.size()) return false;
+    const auto special = [](PegType t) { return t == PegType::Orange || t == PegType::Green ? t : PegType::Blue; };
+    for (size_t i = 0; i < a.pegs.size(); ++i)
+        if (a.pegs[i].id != b.pegs[i].id || special(a.pegs[i].type) != special(b.pegs[i].type)) return false;
+    return true;
+}
+
+// Takes over score and cleared pegs. A cleared peg never comes back in co-op.
+void MergeBoard(BoardState& into, const BoardState& from) {
+    into.score = from.score;
+    if (from.pegs.size() != into.pegs.size()) return;
+    for (size_t i = 0; i < from.pegs.size(); ++i) {
+        if (from.pegs[i].id != into.pegs[i].id) return;
+        if (from.pegs[i].cleared) into.pegs[i].cleared = true;
+    }
+}
+
 // Back to the lobby after a cancelled start.
 void CancelStart(MatchView& v, MatchActions& a, bool waitForPeer) {
     v.phase = Phase::Lobby;
     v.mine = v.theirs = BoardState();
     if (waitForPeer) v.mine.ballsLeft = kForfeited;
     v.incoming = v.sentTotal = 0;
+    v.partnerLeft = false;
     a.convertBlue = 0;
+    a.clearPegs.clear();
     a.loadLevel = false;
 }
 
@@ -154,19 +177,22 @@ void Match::OnConnected() {
 
 void Match::OnDisconnected() {
     if (!IsLinked(view_.phase)) return;
+    if (Coop() && view_.phase == Phase::Playing) { CoopPartnerGone(true); return; }
     view_.phase = Phase::Disconnected;
     view_.incoming = 0;
     actions_.send.clear();
     actions_.convertBlue = 0;
+    actions_.clearPegs.clear();
     actions_.loadLevel = false;
     actions_.notices.push_back("Connection lost");
 }
 
-void Match::HostStart(const LevelRef& level) {
-    if (!view_.isHost) return;
+void Match::HostStart(const LevelRef& level, const Rules& rules) {
+    if (!view_.isHost || view_.linkLost) return;
     if (IsOver(view_.phase) && !theyRematch_) {
         // Remember the pick; it starts once the opponent agrees.
         actions_.level = level;
+        actions_.rules = rules;
         RequestRematch();
         return;
     }
@@ -178,23 +204,40 @@ void Match::HostStart(const LevelRef& level) {
 
     Message m = Make(MsgType::Start);
     m.level = level;
+    m.rules = rules;
     actions_.send.push_back(std::move(m));
+    StartRound(level, rules);
+}
 
+void Match::StartRound(const LevelRef& level, const Rules& rules) {
     view_.phase = Phase::Loading;
     view_.mine = view_.theirs = BoardState();
     view_.incoming = view_.sentTotal = 0;
+    view_.rules = rules;
+    view_.pool = Coop() ? rules.balls : 0;
+    view_.myShots = view_.theirShots = view_.theirLastShot = 0;
+    view_.theyShooting = view_.partnerLeft = view_.linkLost = false;
+    my_ = their_ = Tally();
+    askedClear_.clear();
     meReady_ = theyReady_ = meOut_ = theyOut_ = meRematch_ = theyRematch_ = false;
     actions_.convertBlue = 0;
+    actions_.clearPegs.clear();
     actions_.loadLevel = true;
     actions_.level = level;
+    actions_.rules = rules;
 }
 
 void Match::OnLevelLoaded(const BoardState& b) {
     if (view_.phase != Phase::Loading || meReady_) return;
     meReady_ = true;
     view_.mine = b;
-    actions_.send.push_back(MakeBoard(b));
+    if (Coop()) view_.mine.ballsLeft = view_.rules.balls;
+    actions_.send.push_back(MakeBoard(view_.mine));
     actions_.send.push_back(Make(MsgType::Ready));
+    if (Coop()) {
+        if (theyReady_) CoopBegin();
+        return;
+    }
     if (theyReady_) {
         view_.phase = Phase::Playing;
         actions_.notices.push_back("Go!");
@@ -203,6 +246,14 @@ void Match::OnLevelLoaded(const BoardState& b) {
 }
 
 void Match::OnShotFinished(const ShotResult& r) {
+    if (Coop()) {
+        if (!meReady_ || Forfeited(view_.mine)) return;
+        my_.done = my_.shots;
+        CoopMine(r.after);
+        CoopSend(true);             // the pegs first: done == shots says they are known
+        CoopUpdate();
+        return;
+    }
     // A shot taken after loading but before the opponent is ready still changes
     // our board, so it is reported, but it sends no attack.
     const bool playing = view_.phase == Phase::Playing;
@@ -219,7 +270,7 @@ void Match::OnShotFinished(const ShotResult& r) {
     }
 
     int attack = 0;
-    if (playing) {
+    if (playing && view_.rules.attacks) {
         if (r.greenHit && view_.incoming > 0) {
             view_.incoming = 0;
             actions_.notices.push_back("Blocked!");
@@ -254,6 +305,16 @@ void Match::OnShotFinished(const ShotResult& r) {
 }
 
 void Match::OnBoardCleared() {
+    if (Coop()) {                   // the shot is still running
+        if (!meReady_ || Forfeited(view_.mine)) return;
+        bool changed = false;
+        for (Peg& p : view_.mine.pegs)
+            if (p.type == PegType::Orange && !p.cleared) p.cleared = changed = true;
+        if (!changed) return;
+        CoopSend(true);
+        CoopUpdate();
+        return;
+    }
     if (view_.phase != Phase::Playing && !(view_.phase == Phase::Loading && meReady_)) return;
     if (view_.mine.orangeLeft == 0) return;
     view_.mine.orangeLeft = 0;
@@ -262,6 +323,7 @@ void Match::OnBoardCleared() {
 }
 
 void Match::OnOutOfBalls() {
+    if (Coop()) return;             // the pool decides
     if (view_.phase != Phase::Playing && !(view_.phase == Phase::Loading && meReady_)) return;
     if (meOut_ || view_.mine.orangeLeft == 0) return;
     meOut_ = true;
@@ -273,6 +335,13 @@ void Match::OnOutOfBalls() {
 }
 
 void Match::OnBoardChanged(const BoardState& b) {
+    if (Coop()) {
+        if (!meReady_ || Forfeited(view_.mine)) return;
+        CoopMine(b);
+        CoopSend(true);
+        CoopUpdate();
+        return;
+    }
     if (view_.phase != Phase::Playing && !(view_.phase == Phase::Loading && meReady_)) return;
     if (meOut_ || view_.mine.orangeLeft == 0) return;
     view_.mine = b;
@@ -290,6 +359,14 @@ void Match::OnLevelAborted() {
         return;
     }
     if (view_.phase != Phase::Playing && view_.phase != Phase::Loading) return;
+    if (Coop()) {                   // the partner plays on
+        view_.mine.ballsLeft = kForfeited;
+        if (view_.linkLost) { view_.phase = Phase::Disconnected; return; }
+        actions_.send.push_back(Make(MsgType::Forfeit));
+        view_.phase = Phase::Lost;
+        actions_.notices.push_back("You left the level");
+        return;
+    }
     // Our result is already in: leaving changes nothing.
     if (meOut_ || view_.mine.orangeLeft == 0) return;
     view_.mine.ballsLeft = kForfeited;
@@ -301,12 +378,17 @@ void Match::OnLoadFailed(const std::string& why) {
     if (view_.phase != Phase::Loading) return;
     if (meReady_) { OnLevelAborted(); return; }
     actions_.send.push_back(Make(MsgType::Forfeit));
-    CancelStart(view_, actions_, true);
+    // A partner who already left the level will not answer.
+    CancelStart(view_, actions_, !view_.partnerLeft);
     actions_.notices.push_back(why.empty() ? "The level could not be loaded" : why);
 }
 
 void Match::RequestRematch() {
     if (!IsOver(view_.phase) || meRematch_) return;
+    if (view_.linkLost) {
+        actions_.notices.push_back(view_.theirName + " is gone");
+        return;
+    }
     meRematch_ = true;
     actions_.send.push_back(Make(MsgType::Rematch));
     if (!theyRematch_) {
@@ -314,7 +396,7 @@ void Match::RequestRematch() {
     } else if (view_.isHost) {
         LevelRef next = actions_.level;
         next.seed = next.seed * 1664525u + 1013904223u; // new peg colors
-        HostStart(next);
+        HostStart(next, Rules(actions_.rules));
     }
 }
 
@@ -341,18 +423,16 @@ void Match::OnMessage(const Message& m) {
     case MsgType::Start:
         if (view_.isHost) return;
         if (view_.phase != Phase::Lobby && !(IsOver(view_.phase) && meRematch_)) return;
-        view_.phase = Phase::Loading;
-        view_.mine = view_.theirs = BoardState();
-        view_.incoming = view_.sentTotal = 0;
-        meReady_ = theyReady_ = meOut_ = theyOut_ = meRematch_ = theyRematch_ = false;
-        actions_.convertBlue = 0;
-        actions_.loadLevel = true;
-        actions_.level = m.level;
+        StartRound(m.level, m.rules);
         return;
 
     case MsgType::Ready:
         if (!inGame || theyReady_) return;
         theyReady_ = true; // also after we forfeited while they were loading
+        if (Coop()) {
+            if (meReady_) CoopBegin();
+            return;
+        }
         if (meReady_ && view_.phase == Phase::Loading) {
             view_.phase = Phase::Playing;
             actions_.notices.push_back("Go!");
@@ -362,6 +442,7 @@ void Match::OnMessage(const Message& m) {
 
     case MsgType::Board:
         if (!inGame) return;
+        if (Coop()) { CoopBoard(m.board); return; }
         // Once they have cleared the board, nothing may undo it.
         if (theyReady_ && view_.theirs.orangeLeft == 0) return;
         if (Forfeited(view_.theirs)) return;
@@ -371,8 +452,12 @@ void Match::OnMessage(const Message& m) {
         Resolve(view_, actions_, meOut_, theyOut_);
         return;
 
+    case MsgType::Tally:
+        if (inGame && Coop()) CoopTally(m.tally);
+        return;
+
     case MsgType::Attack: {
-        if (view_.phase != Phase::Playing || meOut_) return;
+        if (view_.phase != Phase::Playing || meOut_ || Coop() || !view_.rules.attacks) return;
         if (m.seq <= lastSeqSeen_) return; // duplicate, or older than one we already took
         lastSeqSeen_ = m.seq;
         const int count = std::min<int>(m.count, kMaxAttack);
@@ -382,13 +467,13 @@ void Match::OnMessage(const Message& m) {
     }
 
     case MsgType::Finished:
-        if (!inGame) return;
+        if (!inGame || Coop()) return;
         view_.theirs.orangeLeft = 0;
         Resolve(view_, actions_, meOut_, theyOut_);
         return;
 
     case MsgType::OutOfBalls:
-        if (!inGame || theyOut_) return;
+        if (!inGame || theyOut_ || Coop()) return;
         theyOut_ = true;
         if (view_.phase == Phase::Playing)
             actions_.notices.push_back(view_.theirName + " is out of balls");
@@ -407,20 +492,23 @@ void Match::OnMessage(const Message& m) {
             actions_.notices.push_back(view_.theirName + " could not load the level");
             return;
         }
+        if (Coop()) { CoopPartnerGone(false); return; }
         if (theyOut_ || view_.theirs.orangeLeft == 0) return; // their result was already in
         view_.theirs.ballsLeft = kForfeited;
         Resolve(view_, actions_, meOut_, theyOut_);
         return;
 
     case MsgType::Rematch:
-        if (!IsOver(view_.phase) || theyRematch_) return;
+        // A co-op partner who left the level may ask while we are still finishing it.
+        if (!IsOver(view_.phase) && !(view_.partnerLeft && inGame)) return;
+        if (theyRematch_) return;
         theyRematch_ = true;
         if (!meRematch_) {
             actions_.notices.push_back(view_.theirName + " wants a rematch");
         } else if (view_.isHost) {
             LevelRef next = actions_.level;
             next.seed = next.seed * 1664525u + 1013904223u;
-            HostStart(next);
+            HostStart(next, Rules(actions_.rules));
         }
         return;
 
@@ -430,6 +518,7 @@ void Match::OnMessage(const Message& m) {
 
     case MsgType::Ping:
     case MsgType::Pong:
+    case MsgType::Flight:       // only for drawing, see partner_ball.h
         return;
     }
 }
@@ -438,7 +527,146 @@ MatchActions Match::TakeActions() {
     MatchActions out = std::move(actions_);
     actions_ = MatchActions();
     actions_.level = out.level; // remembered for a rematch
+    actions_.rules = out.rules;
     return out;
+}
+
+// ---------------------------------------------------------------- co-op
+// Both sides reach the same result here too, from facts that only ever grow:
+//
+// Pegs: a peg is gone for the team once either player cleared it.
+// Balls: pool = starting balls - all shots started + all free balls earned.
+//   If both shoot the last ball at the same moment, both shots count and this
+//   reaches -1. It is shown as 0, and the next free ball only makes it 0.
+//
+// Won: no orange peg is left for the team.
+// Lost: the pool is empty and nobody can shoot again. That needs more than what
+//   we see: the partner may just have shot a ball we don't know about. So wait
+//   until the partner's own message says that no ball is in play and that they
+//   had counted all our shots (seen). From then on they see an empty pool too.
+//   A player answers every new shot of the partner, so this always comes.
+
+void Match::CoopSend(bool board) {
+    if (view_.linkLost || !IsLinked(view_.phase)) return;
+    if (board) actions_.send.push_back(MakeBoard(view_.mine));
+    Message m = Make(MsgType::Tally);
+    m.tally = my_;
+    m.tally.seen = their_.shots;
+    actions_.send.push_back(std::move(m));
+}
+
+void Match::CoopBegin() {
+    if (!SameLevel(view_.mine, view_.theirs)) { // both sides see this and cancel
+        CancelStart(view_, actions_, false);
+        actions_.notices.push_back("The two boards are different. Try another level.");
+        return;
+    }
+    if (view_.phase == Phase::Loading) {
+        view_.phase = Phase::Playing;
+        actions_.notices.push_back("Go!");
+    }
+    CoopUpdate();
+}
+
+void Match::OnShotStarted() {
+    if (!Coop() || view_.phase != Phase::Playing) return;
+    ++my_.shots;
+    CoopSend(false);
+    CoopUpdate();
+}
+
+void Match::OnFreeBalls(int count) {
+    if (!Coop() || view_.phase != Phase::Playing || count <= 0) return;
+    my_.free += static_cast<uint32_t>(count);
+    CoopSend(false);
+    CoopUpdate();
+}
+
+void Match::CoopMine(const BoardState& b) {
+    MergeBoard(view_.mine, b);
+}
+
+void Match::CoopBoard(const BoardState& b) {
+    if (!theyReady_) { view_.theirs = b; return; }  // still loading: the last one counts
+    if (view_.partnerLeft) return;
+    const std::vector<Peg> before = view_.theirs.pegs;
+    MergeBoard(view_.theirs, b);
+    int fresh = 0;                                  // not counting pegs we cleared ourselves
+    if (view_.theirs.pegs.size() == view_.mine.pegs.size())
+        for (size_t i = 0; i < before.size(); ++i)
+            if (view_.theirs.pegs[i].cleared && !before[i].cleared && !view_.mine.pegs[i].cleared) ++fresh;
+    if (fresh > 0) {
+        view_.theirLastShot = fresh;
+        if (view_.phase == Phase::Playing)
+            actions_.notices.push_back(view_.theirName + " cleared " + std::to_string(fresh) +
+                                       (fresh == 1 ? " peg" : " pegs"));
+    }
+    CoopUpdate();
+}
+
+void Match::CoopTally(const Tally& t) {
+    if (!theyReady_ || view_.partnerLeft) return;
+    const bool shot = t.shots > their_.shots;
+    if (t.free > their_.free && view_.phase == Phase::Playing)
+        actions_.notices.push_back(view_.theirName + " won a free ball");
+    their_.shots = std::max(their_.shots, t.shots);
+    their_.free = std::max(their_.free, t.free);
+    their_.done = std::min(their_.shots, std::max(their_.done, t.done));
+    their_.seen = std::max(their_.seen, t.seen);
+    if (shot && !Forfeited(view_.mine)) CoopSend(false);    // tell them we counted it
+    CoopUpdate();
+}
+
+// The other player keeps the board and every ball that is left, including one
+// that was still in play: it can clear nothing any more.
+void Match::CoopPartnerGone(bool linkLost) {
+    if (linkLost) {
+        view_.linkLost = true;
+        actions_.send.clear();
+    }
+    if (view_.partnerLeft || IsOver(view_.phase)) return;
+    view_.partnerLeft = true;
+    their_.free += their_.shots - their_.done;
+    their_.done = their_.shots;
+    if (view_.phase == Phase::Playing)
+        actions_.notices.push_back(view_.theirName + " left. Finish the level alone!");
+    CoopUpdate();
+}
+
+// Works out the pool, the pegs to remove and the result after any new fact.
+void Match::CoopUpdate() {
+    const int64_t left = static_cast<int64_t>(view_.rules.balls) - my_.shots - their_.shots + my_.free + their_.free;
+    view_.pool = static_cast<int>(std::clamp<int64_t>(left, 0, 65535));
+    view_.myShots = static_cast<int>(my_.shots);
+    view_.theirShots = static_cast<int>(their_.shots);
+    view_.theyShooting = their_.done < their_.shots;
+    if (!Forfeited(view_.mine)) view_.mine.ballsLeft = view_.pool;
+    view_.theirs.ballsLeft = view_.pool;
+    if (!meReady_ || !theyReady_ || !IsLinked(view_.phase) || Forfeited(view_.mine)) return;
+
+    std::vector<Peg>& mine = view_.mine.pegs;
+    const std::vector<Peg>& theirs = view_.theirs.pegs;
+    if (mine.size() != theirs.size()) return;               // cannot happen after CoopBegin
+    askedClear_.resize(mine.size());
+    int orange = 0;
+    for (size_t i = 0; i < mine.size(); ++i) {
+        if (theirs[i].cleared && !mine[i].cleared && !askedClear_[i]) {
+            askedClear_[i] = true;
+            actions_.clearPegs.push_back(mine[i].id);
+        }
+        if (mine[i].type == PegType::Orange && !mine[i].cleared && !theirs[i].cleared) ++orange;
+    }
+    view_.mine.orangeLeft = view_.theirs.orangeLeft = orange;
+
+    if (view_.phase != Phase::Playing) return;
+    if (orange == 0) {
+        view_.phase = Phase::Won;
+        actions_.notices.push_back("You cleared it together!");
+    } else if (left <= 0 && my_.done == my_.shots && their_.done == their_.shots &&
+               (view_.partnerLeft || their_.seen == my_.shots)) {
+        view_.phase = Phase::Lost;
+        actions_.notices.push_back("No balls left!");
+    }
 }
 
 } // namespace pvp

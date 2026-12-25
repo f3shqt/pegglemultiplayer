@@ -1,102 +1,126 @@
-# Peggle Deluxe 1v1
+# Hosting, safety and building
 
-Two players race to clear the same level, each in their own game. Big shots turn some of the
-other player's blue pegs orange.
+How to install the mod, join a match and play is on the [main page](../README.md). This page is for the
+player who hosts, and for anyone who wants to know how the mod works or build it.
 
-## You need
+## Safety
 
-- Windows, and your own copy of **Peggle Deluxe 1.01** on Steam. Both players need this version.
-- `PeggleLauncher.exe` and `PegglePvP.dll`, in the same folder
-- Optional: `PeggleDisplay.dll` in that folder too, for a larger borderless view
+- `PeggleLauncher.exe` is not signed, and it adds code to a game that is running. Malware does that
+  too, so Windows or your antivirus may warn about it or block it.
+- If you are not sure about the files, don't run them. You can read the source and
+  [build them yourself](#build). Leave your antivirus on, whatever it says about this mod.
+- The match is not encrypted. A tunnel service such as ngrok carries it and could read or change it.
+- The join code only keeps strangers out of the match. Make a new one each time you play.
+- While ngrok runs, anyone on the internet can reach the mod's port on the host's PC. Close ngrok
+  when you finish playing.
 
-## Play
+## Hosting
 
-1. Start Peggle Deluxe from Steam.
-2. Run `PeggleLauncher.exe`. It loads the mods that are next to it and says when they are ready.
-3. In Peggle, press **F8** to open the 1v1 menu.
-4. One player chooses **Host**. The other enters the host's address and chooses **Join**.
-5. The host opens the level to play, then chooses **Start** in the F8 menu.
+The other player's PC has to be able to reach yours. These steps use ngrok, which gives your PC a
+temporary public address. Only the host needs it.
 
-The host is player 1, shown in yellow. The player who joins is player 2, shown in pink.
+### Set up ngrok once
 
-| Key | What it does |
-|---|---|
-| F8 | Opens or closes the 1v1 menu |
-| F9 | Hides or shows your opponent's board during a match |
+1. Make a free account at [ngrok.com](https://ngrok.com), install ngrok, and run the
+   `ngrok config add-authtoken` command that its setup page shows. Keep that token to yourself.
+2. Add a card to the account. ngrok requires one for TCP tunnels, also on the free plan. Its site
+   lists what the free plan includes.
 
-**Play in a window or in the borderless view, not in full screen.** Switching away from full screen
-minimizes Peggle, and your board stops while it is minimized.
+### Each time you play
 
-The mods are only in memory. No game files are changed, and closing Peggle removes them, so run the
-launcher again each time you start the game. Matches do not count towards your scores or progress.
+1. Open a command window and run `ngrok tcp 127.0.0.1:27500`. Leave it open. The address is on the
+   **Forwarding** line, before the arrow, such as `tcp://0.tcp.example.com:12345`.
+2. Start Peggle with `PeggleLauncher.exe` and click **Multiplayer**, or press F8.
+3. Turn on **Hosting through ngrok or another tunnel**. The mod then only accepts connections that
+   come through a program on your own PC.
+4. Leave **Address** empty and **Port** at 27500. The ngrok address is for your friend, not for you.
+5. Click **New code**, then **Host**.
+6. Send your friend the address from the ngrok window and the 5-character code. The address usually
+   changes each time you start ngrok.
+7. When your friend has joined, press F8 to close the menu and open the level you want to play. Press
+   F8 again, choose **1v1** or **Co-op**, then **Start**. If no level is open, 1-1 starts.
+8. When you finish, choose **Leave** and close the ngrok window.
 
-## Rules
+**Rematch** plays the same level with new peg colors once you both choose it. For another level or
+mode, choose **Leave**, then **Host** again, and let your friend join again. The address and code stay
+the same while ngrok and Peggle stay open.
 
-- The first player to clear all orange pegs wins.
-- If both run out of balls, fewer orange pegs left wins, then the higher score.
-- Restarting or leaving the level during a match loses it.
-- If both clear the board at the same moment, the higher score at that moment wins.
-- Attacks land after your next shot. A green peg blocks everything that is waiting, and a big shot
-  cancels waiting pegs before it sends any.
+### Without ngrok
 
-| Pegs hit in one shot | Pegs sent |
-|---|---|
-| 0-7 | 0 |
-| 8-13 | 1 |
-| 14-19 | 2 |
-| 20-27 | 3 |
-| 28 or more | 4 |
+Leave the tunnel option off, choose **New code** and **Host**, and allow private networks if Windows
+asks about the firewall.
 
-Hitting 5 or more orange pegs in one shot sends 1 extra, up to 4 in total.
+- **Same home network:** your friend joins with your PC's local address, such as `192.168.1.20`.
+- **[Tailscale](https://tailscale.com/download):** a private network between your PCs. Share only
+  your PC with your friend, who then joins with its address, which starts with `100.`. They may also
+  reach other things your PC shares, such as folders.
 
-## Connecting
-
-The game uses TCP port **27500** unless you change it.
-
-**Same home network:** join with the host's local address, such as `192.168.1.20`.
-
-**Different places:** use [Tailscale](https://tailscale.com/download), a private network between
-your PCs. Nothing has to be opened on your router.
-
-1. Both players install Tailscale and sign in, each with their own account.
-2. The host opens **Machines** in the Tailscale admin page, finds their PC, chooses **Share**, and
-   sends the invite link to the other player. Only that PC is shared.
-3. When the invite is accepted, the host sends their PC's Tailscale address, which starts with `100.`.
-4. The other player enters that address in the F8 menu and chooses **Join**.
-
-The person you share with may also reach other things your PC offers on the network, such as shared
-folders. Share only with someone you trust. You can stop sharing on the same page.
-
-If Windows asks the host about the firewall, allow private networks. Forwarding TCP port 27500 on
-the router also works, but then anyone who finds the port can try to join: the mod has no password
-and no encryption.
-
-## Antivirus
-
-The launcher puts the mod into a running game, which is also something malware does, so antivirus
-software may warn about it or block it. Leave your antivirus on. If you are not sure about the files
-you were sent, read the source and build them yourself.
-
-## Problems
+## Error messages
 
 | Message | What to do |
 |---|---|
-| Not Peggle Deluxe 1.01 | Only the Steam version 1.01 works, not Peggle Nights |
+| No mod found | Extract the whole zip, and keep the launcher and `PegglePvP.dll` together |
+| This is not Peggle Deluxe 1.01 | Only the Steam version 1.01 works, not Peggle Nights |
 | The game's code is different | Restart Peggle without other mods |
-| Already loaded | Restart Peggle before loading the mods again or adding another one |
-| Windows blocked access | If Peggle runs as administrator, run the launcher as administrator too |
-| A mod could not start | Look in `PegglePvP.log` or `PeggleDisplay.log`, next to the launcher |
-| Could not connect | Check the address and port, that the host chose Host, and the host's firewall |
+| Already loaded | The mod is running: press F8 in Peggle |
+| Windows blocked access | If Peggle runs as administrator, the launcher has to as well. It is better to run neither that way |
+| The 1v1 mod could not start | Look in `PegglePvP.log`, next to the launcher |
+| No match is being hosted, or No answer | The host checks that ngrok is running and that they clicked Host, then sends the current address |
+| The host didn't answer | The host checks that they clicked Host, and that ngrok and the menu use the same port |
+| That join code isn't right | Check the code. To change it, the host clicks **New code** and hosts again |
+| Different version | Both players use the same `PegglePvP.zip` |
+| Port is already in use | Close other copies of Peggle, or use another port in the menu and in `ngrok tcp` |
 
-`PegglePvP.log` does not contain names or addresses. `PeggleLauncher.exe --check` tests your copy of
-Peggle without loading anything.
+`PegglePvP.log` does not contain names, addresses or join codes. `PeggleLauncher.exe --check` tests
+your copy of Peggle without loading anything.
+
+## How it works
+
+The launcher finds the running game, checks that it is version 1.01 and loads `PegglePvP.dll` into it.
+The DLL compares the game functions it needs with the ones it knows, and does nothing if they differ.
+Then it hooks them with MinHook. Peggle's own files are not changed.
+
+Each PC runs its own Peggle, and the two talk over one TCP connection, on port 27500 unless you change
+it. The host sends the level and a random seed, so both games pick the same orange and green pegs.
+After each shot a player's board is sent to the other PC. In 1v1, attacks go with it. In co-op, both
+PCs add up the shots and free balls to get the same number of shared balls. Your partner's ball is
+only drawn on your screen and can't hit your pegs.
+
+| File in `src` | What it does |
+|---|---|
+| `main.cpp` | Connects the other parts |
+| `game.cpp`, `coop.cpp` | Everything that touches Peggle itself |
+| `match.cpp` | The rules of both modes |
+| `net.cpp`, `protocol.cpp` | The connection, join codes and messages |
+| `ui.cpp` | The menu and what is drawn during a match |
 
 ## Build
 
-Needs Visual Studio 2022 with C++, CMake, and the [MinHook](https://github.com/TsudaKageyu/minhook) source.
+You need Visual Studio 2022 with C++, CMake, and the [MinHook](https://github.com/TsudaKageyu/minhook)
+source. Run this in the `mod` folder:
 
 ```powershell
 .\build.ps1 -MinHookDir C:\src\minhook -Test
+.\package.ps1
 ```
 
-The results go to `dist`.
+`build.ps1` puts the programs in `dist`. `package.ps1` checks them and makes `dist\PegglePvP.zip`, with
+short instructions and the MinHook licence inside. It also prints the zip's SHA-256, which you can
+compare with `Get-FileHash PegglePvP.zip` on another PC to check that it has the same file.
+
+### Practice bot
+
+The build also makes `dist\PeggleBot.exe`, which plays against you or with you on your own PC. In the
+Multiplayer menu, leave **Code** empty and the tunnel option off, and click **Host**. Run the bot, then
+open a level and click **Start**. `PeggleBot.exe --help` lists its options, such as skill and speed.
+
+The bot has no Peggle of its own. In co-op its ball is a simple simulation and doesn't bounce like a
+real one. `package.ps1 -WithBot` adds the bot to the zip.
+
+### Larger view
+
+`PeggleBorderless.zip`, on the [same page](https://github.com/f3shqt/pegglemultiplayer/releases/latest)
+as the mod, shows Peggle in a borderless window that fills the screen. Peggle keeps its 4:3 shape, with
+black bars at the sides. Extract it, put `PeggleDisplay.dll` next to `PeggleLauncher.exe` and start the
+launcher as usual. **F11** switches it off and on. Only the player who wants it needs it. So far it has
+been tried on one PC, with a 1920x1080 screen. The source is in [`display`](display).

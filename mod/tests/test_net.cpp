@@ -54,6 +54,17 @@ static Message BoardMsg(size_t pegs) {
 static bool Same(const Message& a, const Message& b) {
     if (a.type != b.type || a.version != b.version || a.name != b.name || a.count != b.count || a.seq != b.seq) return false;
     if (a.level.stage != b.level.stage || a.level.level != b.level.level || a.level.seed != b.level.seed) return false;
+    if (a.rules.mode != b.rules.mode || a.rules.attacks != b.rules.attacks || a.rules.bestOf != b.rules.bestOf ||
+        a.rules.balls != b.rules.balls) return false;
+    if (a.tally.shots != b.tally.shots || a.tally.done != b.tally.done || a.tally.free != b.tally.free ||
+        a.tally.seen != b.tally.seen) return false;
+    if (a.flight.shot != b.flight.shot || a.flight.steps.size() != b.flight.steps.size()) return false;
+    for (size_t i = 0; i < a.flight.steps.size(); ++i) {
+        const FlightStep &s = a.flight.steps[i], &t = b.flight.steps[i];
+        if (s.ms != t.ms || s.balls.size() != t.balls.size()) return false;
+        for (size_t k = 0; k < s.balls.size(); ++k)
+            if (s.balls[k].id != t.balls[k].id || s.balls[k].x != t.balls[k].x || s.balls[k].y != t.balls[k].y) return false;
+    }
     const BoardState &x = a.board, &y = b.board;
     if (x.orangeLeft != y.orangeLeft || x.ballsLeft != y.ballsLeft || x.score != y.score || x.pegs.size() != y.pegs.size()) return false;
     for (size_t i = 0; i < x.pegs.size(); ++i) {
@@ -67,6 +78,10 @@ static std::vector<Message> Samples() {
     std::vector<Message> v;
     Message m = Make(MsgType::Hello); m.version = 7; m.name = "Player One"; v.push_back(m);
     m = Make(MsgType::Start); m.level = {4, 2, 0xDEADBEEF}; v.push_back(m);
+    m.rules.mode = Mode::Coop; m.rules.attacks = false; m.rules.balls = kCoopBalls; v.push_back(m);
+    m = Make(MsgType::Tally); m.tally = {70000, 69999, 300, 5}; v.push_back(m);
+    m = Make(MsgType::Flight); m.flight = {3, {{1000, {{7, 325.5f, 20.25f}}}, {1020, {{7, -12, 559}, {65535, 660, -8.0625f}}}, {1040, {}}}};
+    v.push_back(m);
     v.push_back(Make(MsgType::Ready));
     v.push_back(BoardMsg(120));
     m = Make(MsgType::Attack); m.count = 9; m.seq = 0x80000001; v.push_back(m);
@@ -129,7 +144,7 @@ static void TestBadFrames() {
     CHECK(Dec({0, 0, 0, 0}) == DecodeResult::Bad);                      // empty frame
     CHECK(Dec({0xFF, 0xFF, 0xFF, 0xFF}) == DecodeResult::Bad);          // huge frame
     CHECK(Dec({1, 0, 0, 0, 0}) == DecodeResult::Bad);                   // unknown types
-    CHECK(Dec({1, 0, 0, 0, 13}) == DecodeResult::Bad);
+    CHECK(Dec({1, 0, 0, 0, 15}) == DecodeResult::Bad);
     CHECK(Dec({'G', 'E', 'T', ' '}) == DecodeResult::Bad);
 
     // Board layout: 4 length, 1 type, 12 ints, 2 count, then 12 bytes per peg.
@@ -147,6 +162,77 @@ static void TestBadFrames() {
     CHECK(patched(23, {0, 0, 0xC0, 0x7F}) == DecodeResult::Bad);        // NaN
     CHECK(patched(27, {0, 0, 0x80, 0x7F}) == DecodeResult::Bad);        // infinity
     CHECK(patched(23, {0xFF, 0xFF, 0x7F, 0x7F}) == DecodeResult::Bad);  // absurdly far away
+
+    // Start: rules follow the level at 17: mode, attacks, best of, balls.
+    const auto start = [](size_t at, uint8_t value) {
+        std::vector<uint8_t> c = Encode(Make(MsgType::Start));
+        c.at(at) = value;
+        return Dec(c);
+    };
+    CHECK(start(17, 1) == DecodeResult::Ok && start(17, 2) == DecodeResult::Bad);
+    CHECK(start(18, 0) == DecodeResult::Ok && start(18, 2) == DecodeResult::Bad);
+    CHECK(start(19, 0) == DecodeResult::Bad && start(19, 3) == DecodeResult::Bad);  // no longer matches yet
+    CHECK(start(20, 1) == DecodeResult::Ok && start(20, 0) == DecodeResult::Bad);
+    CHECK(start(20, kMaxBalls) == DecodeResult::Ok && start(20, kMaxBalls + 1) == DecodeResult::Bad);
+
+    // Totals: shots started, shots finished, free balls, partner's shots seen.
+    const auto tally = [](size_t at, std::vector<uint8_t> with) {
+        Message m = Make(MsgType::Tally);
+        m.tally = {5, 4, 1, 3};
+        std::vector<uint8_t> c = Encode(m);
+        std::copy(with.begin(), with.end(), c.begin() + at);
+        return Dec(c);
+    };
+    CHECK(tally(9, {5}) == DecodeResult::Ok && tally(9, {6}) == DecodeResult::Bad); // more finished than started
+    for (size_t at : {5, 13, 17}) CHECK(tally(at, {0xFF, 0xFF, 0xFF, 0xFF}) == DecodeResult::Bad);
+
+    // Whatever Encode is given, Decode must accept the result.
+    Message odd = Make(MsgType::Start);
+    odd.rules.mode = Mode(9); odd.rules.bestOf = 0; odd.rules.balls = 255;
+    CHECK(Dec(Encode(odd)) == DecodeResult::Ok);
+    odd.rules.balls = 0;
+    CHECK(Dec(Encode(odd)) == DecodeResult::Ok);
+    odd = Make(MsgType::Tally);
+    odd.tally = {0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF};
+    CHECK(Dec(Encode(odd)) == DecodeResult::Ok);
+    odd.tally = {1, 2, 0, 0};
+    CHECK(Dec(Encode(odd)) == DecodeResult::Ok);
+
+    // Moving balls: shot at 5, steps at 9, then per step ms at 10, balls at 14, id 15, x 17, y 19.
+    const auto flight = [](size_t at, std::vector<uint8_t> with) {
+        Message m = Make(MsgType::Flight);
+        m.flight = {5, {{100, {{1, 10, 20}}}, {120, {{1, 11, 22}}}}};
+        std::vector<uint8_t> c = Encode(m);
+        std::copy(with.begin(), with.end(), c.begin() + at);
+        return Dec(c);
+    };
+    CHECK(flight(5, {6}) == DecodeResult::Ok && flight(5, {0, 0, 0, 0x80}) == DecodeResult::Bad);
+    for (int n : {0, 1, 3, 4, 5, 255}) CHECK(flight(9, {uint8_t(n)}) != DecodeResult::Ok);       // step count lies
+    for (int n : {0, 2, 13, 255}) CHECK(flight(14, {uint8_t(n)}) != DecodeResult::Ok);           // ball count lies
+    CHECK(flight(10, {119}) == DecodeResult::Ok && flight(10, {120}) == DecodeResult::Bad); // time must go forward
+    CHECK(flight(21, {0xFF, 0xFF, 0xFF, 0xFF}) == DecodeResult::Bad);                       // hours into the shot
+    const auto units = [](int v) { return std::vector<uint8_t>{uint8_t(v & 0xFF), uint8_t((v >> 8) & 0xFF)}; };
+    CHECK(flight(17, units(700 * 16)) == DecodeResult::Ok && flight(17, units(700 * 16 + 1)) == DecodeResult::Bad);
+    CHECK(flight(17, units(-50 * 16)) == DecodeResult::Ok && flight(17, units(-50 * 16 - 1)) == DecodeResult::Bad);
+    CHECK(flight(19, units(610 * 16)) == DecodeResult::Ok && flight(19, units(610 * 16 + 1)) == DecodeResult::Bad);
+    CHECK(flight(19, units(-50 * 16)) == DecodeResult::Ok && flight(19, units(-32768)) == DecodeResult::Bad);
+
+    // What the game could give us in the worst case is left out, not sent.
+    Message wild = Make(MsgType::Flight);
+    const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    wild.flight.shot = 0xFFFFFFFF;
+    wild.flight.steps = {{10, {}}, {20, {{1, nan, 5}, {2, 5, inf}, {3, 1e30f, 5}, {4, 5, -51}, {5, 6, 7}}}, {20, {}}, {0xFFFFFFFF, {}}};
+    std::vector<uint8_t> wildFrame = Encode(wild);
+    Message tame;
+    CHECK(Decode(wildFrame, tame) == DecodeResult::Ok && tame.flight.steps.size() == 2);
+    CHECK(tame.flight.steps[1].balls.size() == 1 && tame.flight.steps[1].balls[0].id == 5);
+    wild.flight.steps.clear();
+    for (uint32_t i = 0; i < 50; ++i) wild.flight.steps.push_back({i, std::vector<BallAt>(40, BallAt{1, 5, 5})});
+    wildFrame = Encode(wild);
+    CHECK(wildFrame.size() <= 10 + kMaxFlightSteps * (5 + kMaxFlying * 6));
+    CHECK(Decode(wildFrame, tame) == DecodeResult::Ok && tame.flight.steps.size() == kMaxFlightSteps &&
+          tame.flight.steps.back().ms == 49 && tame.flight.steps[0].balls.size() == kMaxFlying);
+
     std::vector<uint8_t> h = Encode(Samples()[0]);
     h[7] = 200;                                                         // name length lies
     CHECK(Dec(h) == DecodeResult::Bad);
@@ -162,7 +248,7 @@ static void TestFuzz() {
         if (i % 2) {
             f.resize(rng() % 64);
             for (uint8_t& c : f) c = uint8_t(rng());
-            if (f.size() >= 5 && i % 4 == 1) { f[0] = uint8_t(f.size() - 4); f[1] = f[2] = f[3] = 0; f[4] = uint8_t(rng() % 13); }
+            if (f.size() >= 5 && i % 4 == 1) { f[0] = uint8_t(f.size() - 4); f[1] = f[2] = f[3] = 0; f[4] = uint8_t(rng() % 15); }
         } else {
             f = Encode(samples[rng() % samples.size()]);
             for (int k = int(rng() % 4); k >= 0; --k) f[rng() % f.size()] = uint8_t(rng());
@@ -293,6 +379,88 @@ static void TestBackpressure() {
     CHECK(ordered);
 }
 
+static void TestSlowLink() {
+    // The other side takes nothing for a while. Ball positions are dropped instead of
+    // waiting in line, and every game message still arrives, in order.
+    const uint16_t port = FreePort();
+    auto host = CreateNetForTest(200, 20000, 5000);
+    host->Host(port);
+    SOCKET s = RawConnect(port);
+    CHECK(s != INVALID_SOCKET);
+    RawSend(s, Encode(Make(MsgType::Ping)));
+    CHECK(Reaches(*host, NetState::Connected, 3000));
+    Message fly = Make(MsgType::Flight);
+    fly.flight.steps = {{1, {{1, 5, 5}}}, {2, {{1, 5, 5}}}, {3, {{1, 5, 5}}}};
+    fly.flight.shot = 1;
+    host->Send(fly);                                // a free link: sent
+    const Message board = BoardMsg(2000);           // fill what Windows itself holds back
+    int boards = 0;
+    for (; boards < 200 && boards * Encode(board).size() < 900 * 1024; ++boards) {
+        host->Send(board);
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // our Pings stay unanswered
+    fly.flight.shot = 2;
+    for (int i = 0; i < 50000; ++i) host->Send(fly);    // 2 MB: more than the limit, if they were kept
+    Message last = Make(MsgType::Attack);
+    last.seq = 77;
+    host->Send(last);
+    CHECK(host->State() == NetState::Connected);
+    std::vector<uint8_t> in;
+    int gotBoards = 0, early = 0, late = 0;
+    bool gotLast = false, clean = true;
+    CHECK(WaitFor(10000, [&] {
+        char tmp[65536];
+        const int n = recv(s, tmp, sizeof tmp, 0);
+        if (n > 0) in.insert(in.end(), tmp, tmp + n);
+        Message m;
+        DecodeResult r;
+        while ((r = Decode(in, m)) == DecodeResult::Ok) {
+            if (m.type == MsgType::Board) ++gotBoards;
+            if (m.type == MsgType::Flight) ++(m.flight.shot == 1 ? early : late);
+            if (m.type == MsgType::Attack) gotLast = m.seq == 77 && gotBoards == boards;
+        }
+        clean &= r != DecodeResult::Bad;
+        return gotLast || n <= 0;
+    }));
+    CHECK(gotLast && clean && gotBoards == boards && early == 1);
+    std::printf("  behind by %d boards: %d of 50000 position messages were queued\n", boards, late);
+    CHECK(late == 0);
+    RawSend(s, Encode(Make(MsgType::Pong)));        // it keeps up again
+    CHECK(WaitFor(3000, [&] {
+        host->Send(fly);
+        char tmp[4096];
+        const int n = recv(s, tmp, sizeof tmp, 0);
+        if (n > 0) in.insert(in.end(), tmp, tmp + n);
+        Message m;
+        bool found = false;
+        while (Decode(in, m) == DecodeResult::Ok) found |= m.type == MsgType::Flight;
+        return found || n <= 0;
+    }));
+    closesocket(s);
+    host->Close();
+}
+
+static void TestSteadyFlight() {
+    // On a good connection the positions get through, also around our own Pings.
+    const uint16_t port = FreePort();
+    auto host = CreateNetForTest(50, 2000, 2000), client = CreateNetForTest(50, 2000, 2000);
+    host->Host(port);
+    client->Join("127.0.0.1", port);
+    CHECK(Connected(*host, *client));
+    int got = 0;
+    Message m, fly = Make(MsgType::Flight);
+    for (int i = 0; i < 100; ++i) {
+        fly.flight.shot = uint32_t(i);
+        host->Send(fly);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        while (client->Poll(m)) got += m.type == MsgType::Flight;
+    }
+    WaitFor(500, [&] { while (client->Poll(m)) ++got; return got == 100; });
+    std::printf("  %d of 100 position messages arrived\n", got);
+    CHECK(got == 100);
+}
+
 static void TestHostileAndSilentPeers() {
     const uint16_t port = FreePort();
     auto host = CreateNetForTest(50, 400, 300);
@@ -383,6 +551,7 @@ int main() {
     const struct { const char* name; void (*run)(); } tests[] = {
         {"round trip", TestRoundTrip}, {"bad frames", TestBadFrames}, {"fuzz", TestFuzz},
         {"localhost exchange", TestExchange}, {"backpressure", TestBackpressure},
+        {"slow link", TestSlowLink}, {"steady positions", TestSteadyFlight},
         {"hostile and silent peers", TestHostileAndSilentPeers}, {"failures", TestFailures},
         {"close and reopen", TestCloseAndReopen},
     };

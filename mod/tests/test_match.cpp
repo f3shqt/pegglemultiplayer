@@ -340,7 +340,7 @@ static void TestUnits() {
     }
     { // every message in every phase, then a disconnect: no crash, no illegal result
         for (int phase = 0; phase < 6; ++phase)
-            for (int t = 0; t <= 13; ++t) {
+            for (int t = 0; t <= 15; ++t) {
                 Match h, c;
                 if (phase == 1) c.Begin(false, "Bob");
                 if (phase == 2) ToLobby(h, c);
@@ -361,6 +361,138 @@ static void TestUnits() {
                 MatchActions a = c.TakeActions();
                 CHECK(a.send.empty() && a.convertBlue == 0 && !a.loadLevel);
             }
+    }
+}
+
+static Rules CoopRules(int balls = 3) {
+    Rules r; r.mode = Mode::Coop; r.balls = static_cast<uint8_t>(balls);
+    return r;
+}
+static void ToCoop(Match& h, Match& c, const BoardState& lvl, int balls = 3) {
+    ToLobby(h, c);
+    h.HostStart(LevelRef(), CoopRules(balls)); Pump(h, c);
+    h.OnLevelLoaded(lvl); c.OnLevelLoaded(lvl); Pump(h, c);
+    CHECK(h.View().phase == Phase::Playing && c.View().phase == Phase::Playing);
+    CHECK(h.View().pool == balls && c.View().pool == balls && c.View().rules.mode == Mode::Coop);
+}
+static BoardState Without(BoardState b, std::initializer_list<int> gone) {
+    for (int i : gone) b.pegs[i].cleared = true;
+    return b;
+}
+static bool Both(const Match& a, const Match& b, Phase p) { return a.View().phase == p && b.View().phase == p; }
+
+static void TestCoop() {
+    const BoardState lvl = MakeLevel(2, 6);     // pegs 0 and 1 are orange
+    { // one pool: any shot takes a ball at once, a free ball goes back in
+        Match h, c; ToCoop(h, c, lvl);
+        h.OnShotStarted(); CHECK(h.View().pool == 2);
+        Pump(h, c); CHECK(c.View().pool == 2 && c.View().theirShots == 1 && c.View().theyShooting);
+        c.OnShotStarted(); Pump(h, c);          // both balls in play
+        CHECK(h.View().pool == 1 && c.View().pool == 1 && h.View().theyShooting);
+        c.OnFreeBalls(1); Pump(h, c); CHECK(h.View().pool == 2 && c.View().pool == 2);
+        MatchActions kc;
+        h.OnShotFinished(Shot(Without(lvl, {0, 4}), 2, 1));
+        for (auto& m : h.TakeActions().send) c.OnMessage(m);
+        kc = c.TakeActions();
+        CHECK((kc.clearPegs == std::vector<uint16_t>{0, 4}) && !c.View().theyShooting && c.View().theirLastShot == 2);
+        CHECK(c.View().mine.orangeLeft == 1 && c.View().theirs.orangeLeft == 1);
+        c.OnBoardChanged(Without(lvl, {0, 4})); // after removing them
+        Pump(h, c); h.TakeActions(); CHECK(c.TakeActions().clearPegs.empty());
+        // The partner's ball also hits a peg we took meanwhile, and the last orange.
+        c.OnShotFinished(Shot(Without(lvl, {0, 1, 4}), 1, 1));
+        CHECK(c.View().phase == Phase::Won);
+        Pump(h, c); CHECK(Both(h, c, Phase::Won) && h.View().theirLastShot == 1);
+        CHECK(h.View().myShots == 1 && h.View().theirShots == 1 && c.View().myShots == 1);
+    }
+    { // both shoot the last ball: both count, it shows 0, and only then is it over
+        Match h, c; ToCoop(h, c, lvl, 1);
+        h.OnShotStarted(); c.OnShotStarted(); Pump(h, c);
+        CHECK(h.View().pool == 0 && c.View().pool == 0 && Both(h, c, Phase::Playing));
+        h.OnShotFinished(Shot(lvl, 0, 0)); Pump(h, c); CHECK(Both(h, c, Phase::Playing));
+        c.OnFreeBalls(1); Pump(h, c); CHECK(h.View().pool == 0 && c.View().pool == 0); // pays for the extra shot
+        c.OnFreeBalls(1); Pump(h, c); CHECK(h.View().pool == 1 && c.View().pool == 1);
+        c.OnShotFinished(Shot(lvl, 0, 0)); Pump(h, c); CHECK(Both(h, c, Phase::Playing));
+        h.OnShotStarted(); h.OnShotFinished(Shot(lvl, 0, 0)); Pump(h, c);
+        CHECK(Both(h, c, Phase::Lost));
+    }
+    { // the final shot earns a ball just before it ends
+        Match h, c; ToCoop(h, c, lvl, 1);
+        h.OnShotStarted(); h.OnFreeBalls(1); h.OnShotFinished(Shot(lvl, 0, 0));
+        CHECK(h.View().phase == Phase::Playing && h.View().pool == 1);
+        Pump(h, c); CHECK(Both(h, c, Phase::Playing) && c.View().pool == 1);
+    }
+    { // never lost before the partner has counted our shots: their ball may be in the air
+        Match h, c; ToCoop(h, c, lvl, 1);
+        h.OnShotStarted(); h.OnShotFinished(Shot(lvl, 0, 0));
+        CHECK(h.View().phase == Phase::Playing);
+        const MatchActions a = h.TakeActions();
+        c.OnShotStarted();                      // has not heard of our shot yet
+        for (auto& m : a.send) c.OnMessage(m);
+        Pump(h, c); CHECK(Both(h, c, Phase::Playing) && h.View().theyShooting);
+        c.OnShotFinished(Shot(Without(lvl, {0, 1}), 2, 2)); Pump(h, c);
+        CHECK(Both(h, c, Phase::Won));
+    }
+    { // old and repeated totals change nothing
+        Match h, c; ToCoop(h, c, lvl);
+        h.OnShotStarted(); const MatchActions first = h.TakeActions();
+        h.OnFreeBalls(2); h.OnShotFinished(Shot(lvl, 0, 0)); const MatchActions second = h.TakeActions();
+        for (auto* a : {&first, &second, &first, &second, &first})
+            for (auto& m : a->send) if (m.type == MsgType::Tally) c.OnMessage(m);
+        CHECK(c.View().pool == 4 && c.View().theirShots == 1 && !c.View().theyShooting);
+    }
+    { // the partner leaves mid-shot: their ball goes back and we play on, then a rematch works
+        Match h, c; ToCoop(h, c, lvl);
+        c.OnShotStarted(); Pump(h, c); CHECK(h.View().pool == 2);
+        c.OnLevelAborted(); Pump(h, c);
+        CHECK(c.View().phase == Phase::Lost && h.View().phase == Phase::Playing);
+        CHECK(h.View().pool == 3 && h.View().partnerLeft && !h.View().linkLost && !h.View().theyShooting);
+        c.RequestRematch(); Pump(h, c); CHECK(h.View().phase == Phase::Playing);
+        h.OnBoardCleared(); Pump(h, c); CHECK(h.View().phase == Phase::Won);
+        MatchActions kh, kc; h.RequestRematch(); Pump(h, c, &kh, &kc);
+        CHECK(kh.loadLevel && kc.loadLevel && Both(h, c, Phase::Loading) && c.View().rules.balls == 3);
+        CHECK(!h.View().partnerLeft && h.View().pool == 3 && c.View().rules.mode == Mode::Coop);
+    }
+    { // the connection drops: both keep playing, each with every ball
+        Match h, c; ToCoop(h, c, lvl, 1);
+        h.OnShotStarted(); Pump(h, c);
+        c.OnDisconnected(); h.OnMessage(Msg(MsgType::Bye));
+        CHECK(Both(h, c, Phase::Playing) && h.View().linkLost && c.View().linkLost && c.View().pool == 1);
+        h.OnShotFinished(Shot(lvl, 0, 0)); CHECK(h.View().phase == Phase::Lost && h.TakeActions().send.empty());
+        h.RequestRematch(); h.HostStart(LevelRef()); CHECK(h.View().phase == Phase::Lost && h.TakeActions().send.empty());
+        c.OnShotStarted(); c.OnShotFinished(Shot(Without(lvl, {0, 1}), 2, 2)); CHECK(c.View().phase == Phase::Won);
+        Match x, y; ToCoop(x, y, lvl); x.OnDisconnected(); x.OnLevelAborted(); CHECK(x.View().phase == Phase::Disconnected);
+    }
+    { // not the same level on both PCs
+        Match h, c; ToLobby(h, c); h.HostStart(LevelRef(), CoopRules()); Pump(h, c);
+        BoardState other = lvl; std::swap(other.pegs[0].type, other.pegs[5].type);
+        h.OnLevelLoaded(lvl); c.OnLevelLoaded(other); Pump(h, c);
+        CHECK(Both(h, c, Phase::Lobby));
+        h.HostStart(LevelRef(), CoopRules()); Pump(h, c); h.OnLevelLoaded(lvl); c.OnLevelLoaded(lvl); Pump(h, c);
+        CHECK(Both(h, c, Phase::Playing));
+    }
+    { // the partner leaves while we are still loading, and then our level fails
+        Match h, c; ToLobby(h, c); h.HostStart(LevelRef(), CoopRules()); Pump(h, c);
+        c.OnLevelLoaded(lvl); c.OnLevelAborted(); Pump(h, c);
+        h.OnLoadFailed("no"); Pump(h, c); CHECK(Both(h, c, Phase::Lobby));
+        h.HostStart(LevelRef(), CoopRules()); CHECK(h.View().phase == Phase::Loading);
+    }
+    { // 1v1 messages mean nothing in co-op, and strange ones do no harm
+        for (int t = 0; t <= 15; ++t) {
+            Match h, c; ToCoop(h, c, lvl);
+            Message m = Msg(static_cast<MsgType>(t)); m.seq = 1; m.count = 3; m.board = MakeLevel(1, 1);
+            m.tally = {90000, 90000, 100000, 7};
+            c.OnMessage(m); c.OnMessage(m); c.TakeActions();
+            CHECK(c.View().phase == Phase::Playing && c.View().incoming == 0);
+            CHECK(c.View().mine.pegs.size() == lvl.pegs.size() && c.View().theirs.pegs.size() == lvl.pegs.size());
+            c.OnShotStarted(); c.OnShotFinished(Shot(Without(lvl, {0, 1}), 2, 2)); CHECK(c.View().phase == Phase::Won);
+        }
+    }
+    { // 1v1 with attacks off
+        Match h, c; ToLobby(h, c); Rules r; r.attacks = false; h.HostStart(LevelRef(), r); Pump(h, c);
+        h.OnLevelLoaded(lvl); c.OnLevelLoaded(lvl); Pump(h, c);
+        h.OnShotFinished(Shot(lvl, 30, 6)); CHECK(h.View().sentTotal == 0);
+        c.OnMessage(Atk(1, 3)); CHECK(c.View().incoming == 0);
+        h.OnShotStarted(); h.OnFreeBalls(1); CHECK(CountType(h.TakeActions().send, MsgType::Tally) == 0);
     }
 }
 
@@ -601,8 +733,240 @@ private:
     int maxDelay_ = 1;
 };
 
+// ------------------------------------------------------------- co-op simulation
+struct CoopStats {
+    long games = 0, won = 0, lost = 0, shots = 0, freeBalls = 0, lastBallTies = 0, freeOnFinal = 0;
+    long left = 0, dropped = 0, loadFailed = 0, together = 0, fever = 0;
+    int deepest = 0;
+};
+
+// Two games, each with its own board and at most one ball in play. A step is a
+// frame: the mod reports what the game did, reads the network and changes the
+// board; then the player may click.
+class CoopSim {
+public:
+    CoopSim(uint32_t seed, CoopStats& s) : rng_(seed), st_(s) {
+        maxDelay_ = R(0, 3) == 0 ? R(100, 900) : R(1, 25);
+        skill_ = R(4, 30);
+    }
+
+    void Run(int games) {
+        s_[0].m.Begin(true, "H"); s_[1].m.Begin(false, "C");
+        for (auto& s : s_) s.m.OnConnected();
+        Drain(0); Drain(1);
+        const long dropAt = R(0, 5) == 0 ? R(0, 8000) : -1;
+        for (now_ = 0; now_ < 400000; ++now_) {
+            if (now_ == dropAt) Drop();
+            for (int i = 0; i < 2; ++i) Step(i);
+            if (linked_ && s_[0].m.View().phase == Phase::Lobby) {
+                s_[0].m.HostStart(LevelRef(), CoopRules(R(1, 12))); Drain(0);
+            }
+            const bool quiet = s_[0].inbox.empty() && s_[1].inbox.empty() && !s_[0].flying && !s_[1].flying;
+            if (!quiet) continue;
+            Agree();
+            const Phase a = s_[0].m.View().phase, b = s_[1].m.View().phase;
+            if (!linked_) {
+                if ((Over(a) || a == Phase::Disconnected) && (Over(b) || b == Phase::Disconnected)) return;
+            } else if (Over(a) && Over(b) && s_[0].rematchAt < 0 && s_[1].rematchAt < 0) {
+                Judge();
+                if (--games == 0) return;
+                for (auto& s : s_) if (!s.asked) s.rematchAt = now_ + R(1, 100);
+            }
+        }
+        CHECK(!"co-op game got stuck");
+    }
+
+private:
+    struct Player {
+        Match m;
+        BoardState board;
+        std::deque<std::pair<long, Message>> inbox;
+        std::vector<Message> old;       // totals sent to this player in this game
+        std::vector<uint16_t> pendingClear;
+        long lastDelivery = 0, loadAt = -1, rematchAt = -1, clickAt = -1;
+        bool flying = false, startUnreported = false, feverReported = false, left = false, asked = false;
+        long landAt = 0, freeAt = -1, feverAt = -1;
+        ShotResult shot;
+        int shots = 0, free = 0;        // what really happened
+    };
+
+    int R(int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng_); }
+
+    void Drop() {
+        linked_ = false;
+        for (auto& s : s_) {
+            const bool playing = s.m.View().phase == Phase::Playing;
+            s.inbox.clear();
+            s.m.OnDisconnected(); s.m.TakeActions();
+            CHECK(s.m.View().phase == (playing ? Phase::Playing : Phase::Disconnected) || Over(s.m.View().phase));
+            if (playing) { ++st_.dropped; CHECK(s.m.View().linkLost); }
+            else { s.loadAt = -1; s.rematchAt = -1; }
+        }
+    }
+
+    void Drain(int i) {
+        Player& s = s_[i];
+        Player& to = s_[1 - i];
+        MatchActions a = s.m.TakeActions();
+        CHECK(a.convertBlue == 0);
+        if (a.loadLevel) {
+            CHECK(s.loadAt < 0);
+            s.loadAt = now_ + R(1, 300);
+            s.flying = s.startUnreported = s.left = s.asked = false;
+            s.pendingClear.clear(); s.old.clear();
+            s.shots = s.free = 0;
+        }
+        for (uint16_t id : a.clearPegs) {       // each peg is asked for once
+            CHECK(std::find(s.pendingClear.begin(), s.pendingClear.end(), id) == s.pendingClear.end());
+            s.pendingClear.push_back(id);
+        }
+        for (auto& m : a.send) {
+            if (!linked_) { CHECK(!"sent after the connection was lost"); continue; }
+            to.lastDelivery = std::max(to.lastDelivery, now_ + R(1, maxDelay_));
+            to.inbox.emplace_back(to.lastDelivery, m);
+        }
+        if (s.m.View().phase == Phase::Lobby) s.loadAt = -1;
+    }
+
+    void Step(int i) {
+        Player& s = s_[i];
+        // 1. what the game did since the last frame
+        if (s.startUnreported) { s.startUnreported = false; s.m.OnShotStarted(); Drain(i); }
+        if (s.flying) {
+            if (now_ == s.freeAt) { ++s.free; ++st_.freeBalls; s.m.OnFreeBalls(1); Drain(i); }
+            if (now_ == s.feverAt) { ++st_.fever; s.m.OnBoardChanged(s.m.View().mine); s.m.OnBoardCleared(); Drain(i); }
+            if (now_ >= s.landAt) {
+                s.flying = false;
+                s.board = s.shot.after;
+                s.m.OnShotFinished(s.shot);
+                Drain(i);
+            }
+        }
+        // 2. the network
+        while (!s.inbox.empty() && s.inbox.front().first <= now_) {
+            const Message m = s.inbox.front().second;
+            s.inbox.pop_front();
+            const Phase before = s.m.View().phase;
+            s.m.OnMessage(m);
+            // A result stands until the next start. If we left early, the partner's level may still fail to load.
+            const Phase after = s.m.View().phase;
+            if (Over(before)) CHECK(after == before || after == Phase::Loading || (s.left && after == Phase::Lobby));
+            if (m.type == MsgType::Tally) s.old.push_back(m);
+            if (!s.old.empty() && R(0, 3) == 0) s.m.OnMessage(s.old[R(0, static_cast<int>(s.old.size()) - 1)]);
+            Drain(i);
+        }
+        // 3. loading, leaving, rematch
+        const Phase p = s.m.View().phase;
+        if ((p == Phase::Playing || p == Phase::Loading) && R(0, 40000) == 0) {
+            const bool ready = s.loadAt < 0;
+            s.m.OnLevelAborted(); Drain(i);
+            s.loadAt = -1; s.flying = s.startUnreported = false;
+            if (ready) { s.left = true; ++st_.left; }
+            if (ready && linked_ && R(0, 1)) { s.asked = true; s.rematchAt = now_ + R(1, 50); }
+        }
+        if (s.loadAt == now_) {
+            s.loadAt = -1;
+            if (R(0, 19) == 0) { ++st_.loadFailed; s.m.OnLoadFailed(""); Drain(i); }
+            else { s.board = MakeLevel(25, 60); s.m.OnLevelLoaded(s.board); Drain(i); s.clickAt = now_ + R(1, 100); }
+        }
+        if (s.rematchAt == now_) { s.rematchAt = -1; s.m.RequestRematch(); Drain(i); }
+        // 4. the partner's pegs, between shots only
+        if (!s.flying && !s.pendingClear.empty() && s.loadAt < 0) {
+            for (uint16_t id : s.pendingClear) s.board.pegs[id].cleared = true;
+            s.pendingClear.clear();
+            s.m.OnBoardChanged(s.board); Drain(i);
+        }
+        const MatchView& v = s.m.View();
+        CHECK(v.pool >= 0);
+        // 5. the game: the player clicks, if shooting is not locked
+        if (!s.flying && s.loadAt < 0 && v.phase == Phase::Playing && v.pool > 0 && now_ >= s.clickAt) Shoot(s);
+    }
+
+    void Shoot(Player& s) {
+        s.flying = s.startUnreported = true;
+        s.feverAt = s.freeAt = -1;
+        ++s.shots; ++st_.shots;
+        if (s_[0].flying && s_[1].flying) ++st_.together;
+        const int total = s.m.View().rules.balls - s_[0].shots - s_[1].shots + s_[0].free + s_[1].free;
+        if (linked_ && !s_[0].left && !s_[1].left && total < 0) {
+            ++st_.lastBallTies;
+            st_.deepest = std::min(st_.deepest, total);
+            // One ball too many at most, unless messages take longer than a whole shot.
+            CHECK(total >= -1 || maxDelay_ >= 100);
+        }
+        const int length = R(100, 700);
+        s.landAt = now_ + length;
+        s.shot = ShotResult();
+        s.shot.after = s.board;
+        std::vector<Peg*> live;
+        for (Peg& p : s.shot.after.pegs) if (!p.cleared) live.push_back(&p);
+        std::shuffle(live.begin(), live.end(), rng_);
+        for (int k = 0, n = R(0, skill_); k < n && k < static_cast<int>(live.size()); ++k) {
+            live[k]->cleared = true;
+            ++s.shot.pegsHit;
+            s.shot.after.score += 10;
+        }
+        const bool cleared = std::none_of(s.shot.after.pegs.begin(), s.shot.after.pegs.end(),
+                                          [](const Peg& p) { return p.type == PegType::Orange && !p.cleared; });
+        if (cleared && R(0, 3)) s.feverAt = now_ + R(1, length); // told at once, the shot ends later
+        if (R(0, 4) == 0) {
+            s.freeAt = R(0, 1) ? s.landAt : now_ + R(1, length); // often in the last frame
+            if (total <= 0) ++st_.freeOnFinal;
+        }
+        s.clickAt = s.landAt + R(1, 400);
+    }
+
+    // With nothing on the way and no ball in play, both know the same.
+    void Agree() {
+        if (!linked_ || s_[0].left || s_[1].left) return;
+        const MatchView &a = s_[0].m.View(), &b = s_[1].m.View();
+        const auto in = [](Phase p) { return p == Phase::Playing || Over(p); };
+        if (!in(a.phase) || !in(b.phase) || s_[0].asked || s_[1].asked) return;
+        CHECK(a.phase == b.phase);
+        CHECK(a.pool == b.pool && a.myShots == b.theirShots && b.myShots == a.theirShots);
+        CHECK(a.mine.orangeLeft == b.mine.orangeLeft && a.mine.score == b.theirs.score && b.mine.score == a.theirs.score);
+        if (Over(a.phase)) return;              // a ball that lands after the win is not counted
+        const int total = a.rules.balls - s_[0].shots - s_[1].shots + s_[0].free + s_[1].free;
+        CHECK(a.pool == std::max(0, total));    // no ball lost, none made up
+        CHECK(a.myShots == s_[0].shots && b.myShots == s_[1].shots);
+    }
+
+    void Judge() {
+        ++st_.games;
+        const MatchView &a = s_[0].m.View(), &b = s_[1].m.View();
+        if (s_[0].left || s_[1].left) {
+            CHECK((!s_[0].left || a.phase == Phase::Lost) && (!s_[1].left || b.phase == Phase::Lost));
+            return;
+        }
+        CHECK(a.phase == b.phase);
+        int orange = 0;
+        for (size_t k = 0; k < a.mine.pegs.size(); ++k) {
+            const bool gone = s_[0].board.pegs[k].cleared;
+            CHECK(gone == s_[1].board.pegs[k].cleared);             // the same board in both games
+            CHECK((a.mine.pegs[k].cleared || a.theirs.pegs[k].cleared) == gone);
+            CHECK((b.mine.pegs[k].cleared || b.theirs.pegs[k].cleared) == gone);
+            if (a.mine.pegs[k].type == PegType::Orange && !gone) ++orange;
+        }
+        CHECK(a.mine.orangeLeft == orange && b.mine.orangeLeft == orange);
+        CHECK(a.phase == (orange == 0 ? Phase::Won : Phase::Lost));
+        if (a.phase == Phase::Won) ++st_.won;
+        else {
+            ++st_.lost;
+            CHECK(a.rules.balls - s_[0].shots - s_[1].shots + s_[0].free + s_[1].free <= 0 && a.pool == 0);
+        }
+    }
+
+    std::mt19937 rng_;
+    CoopStats& st_;
+    Player s_[2];
+    long now_ = 0;
+    int maxDelay_ = 1, skill_ = 8;
+    bool linked_ = true;
+};
+
 int main() {
     TestUnits();
+    TestCoop();
     std::printf("unit tests: %d checks, %d failed\n", g_checks, g_failed);
     Stats st;
     for (uint32_t seed = 1; seed <= 3000; ++seed) Sim(seed, st).Run(3);
@@ -619,6 +983,16 @@ int main() {
     CHECK(st.earlyClears > 0 && st.crossedEarly > 0 && st.crossedMixed > 0);
     CHECK(st.forfeits > 0 && st.bothForfeit > 0 && st.loadFailed > 0 && st.shortfalls > 0);
     CHECK(st.crossed > 0 && st.bothOut > 0 && st.corrected > 0 && st.staleDelivered > 0 && st.disconnects > 0);
+    CoopStats co;
+    for (uint32_t seed = 1; seed <= 3000; ++seed) CoopSim(seed, co).Run(3);
+    std::printf("co-op: %ld games finished together, %ld won, %ld lost, %ld shots, %ld with both balls in play\n",
+                co.games, co.won, co.lost, co.shots, co.together);
+    std::printf("  free balls %ld, %ld of them on a final shot, last ball shot by both %ld (deepest debt %d)\n",
+                co.freeBalls, co.freeOnFinal, co.lastBallTies, -co.deepest);
+    std::printf("  left mid-game %ld, played on after a lost connection %ld, failed loads %ld, clears told mid-shot %ld\n",
+                co.left, co.dropped, co.loadFailed, co.fever);
+    CHECK(co.won > 0 && co.lost > 0 && co.together > 0 && co.freeOnFinal > 0 && co.lastBallTies > 0);
+    CHECK(co.left > 0 && co.dropped > 0 && co.loadFailed > 0 && co.fever > 0);
     std::printf("%s: %d checks, %d failed\n", g_failed ? "FAILED" : "PASSED", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

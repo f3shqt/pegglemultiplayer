@@ -25,11 +25,11 @@ target_include_directories(minhook PUBLIC "${MINHOOK_DIR}/include")
 target_compile_options(minhook PRIVATE /W0)
 
 add_library(PegglePvP SHARED
-  src/main.cpp src/game.cpp src/match.cpp src/net.cpp src/protocol.cpp src/ui.cpp src/pvp.h)
+  src/main.cpp src/game.cpp src/coop.cpp src/match.cpp src/net.cpp src/protocol.cpp src/ui.cpp src/pvp.h)
 target_link_libraries(PegglePvP PRIVATE minhook ws2_32 user32 gdi32)
 
 add_executable(PeggleLauncher launcher/launcher.cpp)
-target_link_libraries(PeggleLauncher PRIVATE user32)
+target_link_libraries(PeggleLauncher PRIVATE user32 shell32)
 
 # Practice opponent, for testing a match without a second player.
 add_executable(PeggleBot tests/bot.cpp src/match.cpp src/net.cpp src/protocol.cpp)
@@ -49,6 +49,8 @@ function(pvp_test name)
   set_tests_properties(${name} PROPERTIES TIMEOUT 60)
 endfunction()
 pvp_test(test_net src/net.cpp src/protocol.cpp)
+pvp_test(test_joincode src/net.cpp src/protocol.cpp)
 pvp_test(test_match src/match.cpp)
-pvp_test(test_ui) # includes src/ui.cpp itself
+pvp_test(test_ball)
+pvp_test(test_ui src/net.cpp src/protocol.cpp) # includes src/ui.cpp itself
 pvp_test(test_glue src/match.cpp) # includes src/main.cpp itself

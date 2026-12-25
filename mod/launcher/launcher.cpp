@@ -2,6 +2,7 @@
 // into a copy of Peggle Deluxe 1.01 that the player has already started. It
 // never opens or changes any game file.
 #include <windows.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #include <cstdio>
 #include <cstring>
@@ -109,6 +110,19 @@ bool SignaturesMatch(HANDLE process) {
     return true;
 }
 
+// True once the main menu, a level or the level list is open. Loading the mod
+// while Peggle is still starting up has not been tested.
+bool PastLoadingScreen(HANDLE process) {
+    auto read = [process](DWORD address) {
+        DWORD value = 0;
+        SIZE_T n = 0;
+        return ReadProcessMemory(process, reinterpret_cast<const void*>(static_cast<ULONG_PTR>(address)),
+                                 &value, sizeof(value), &n) && n == sizeof(value) ? value : 0;
+    };
+    const DWORD app = read(0x687394);
+    return app && (read(app + 0x7CC) || read(app + 0x7B8) || read(app + 0x7C8));
+}
+
 bool IsX86Dll(const std::wstring& path) {
     FILE* f = nullptr;
     if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return false;
@@ -138,6 +152,7 @@ int Fail(const char* text) {
 int LoadMod(HANDLE game, DWORD pid, const Mod& mod, const std::wstring& dll);
 
 int Run(DWORD pid, bool checkOnly) {
+    const bool picked = pid != 0;
     const std::wstring folder = OwnFolder();
     std::vector<const Mod*> mods;
     for (const Mod& m : kMods) {
@@ -154,8 +169,17 @@ int Run(DWORD pid, bool checkOnly) {
     if (!pid) {
         auto games = FindGames();
         if (games.empty()) {
-            printf("Start Peggle Deluxe from Steam. Waiting for it (Ctrl+C to cancel)...\n");
-            while (games.empty()) { Sleep(500); games = FindGames(); }
+            // Steam starts its own copy; the launcher never runs a game file itself.
+            const auto opened = reinterpret_cast<INT_PTR>(
+                checkOnly ? nullptr : ShellExecuteW(nullptr, L"open", L"steam://rungameid/3480", nullptr, nullptr, SW_SHOWNORMAL));
+            printf(opened > 32 ? "Starting Peggle Deluxe through Steam. This can take a moment...\n"
+                               : "Start Peggle Deluxe from Steam. Waiting for it (Ctrl+C to cancel)...\n");
+            for (int i = 0; games.empty(); ++i) {
+                if (i == 60 && opened > 32)
+                    printf("Still waiting. If Steam is asking something, answer it, or start Peggle yourself.\n");
+                Sleep(500);
+                games = FindGames();
+            }
         }
         if (games.size() > 1) {
             printf("\nMore than one copy of Peggle is running. Close the extras, or pick one:\n");
@@ -203,6 +227,13 @@ int Run(DWORD pid, bool checkOnly) {
     if (checkOnly) {
         printf("This copy of Peggle is supported. Check only: nothing was loaded.\n");
         return 0;
+    }
+
+    if (!picked && !PastLoadingScreen(game.h)) {
+        printf("Waiting for Peggle's main menu. Click through the loading screen if it asks...\n");
+        while (!PastLoadingScreen(game.h))
+            if (WaitForSingleObject(game.h, 500) == WAIT_OBJECT_0) return Fail("Peggle closed before the mod was loaded.");
+        Sleep(1000);
     }
 
     // The version was checked before anything was loaded: the first mod changes the
@@ -292,6 +323,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     // Keep the window open when started by double-click.
     DWORD owners[2];
-    if (GetConsoleProcessList(owners, 2) == 1) { printf("\nPress Enter to close."); (void)getchar(); }
+    if (GetConsoleProcessList(owners, 2) == 1) {
+        if (result == 0) { printf("\nThis window closes by itself.\n"); Sleep(5000); }
+        else { printf("\nPress Enter to close."); (void)getchar(); }
+    }
     return result;
 }

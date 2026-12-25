@@ -208,7 +208,7 @@ void Load(World& w, uint32_t seed) {
 void TestCheckImage(const std::vector<uint8_t>& good) {
     std::string error;
     CHECK(CheckImage(good.data(), error));
-    CHECK(sizeof kSignatures / sizeof *kSignatures == 43);
+    CHECK(sizeof kSignatures / sizeof *kSignatures == 50);
     for (const Hook& h : g_hooks) {
         bool listed = false;
         for (const Signature& s : kSignatures) listed |= s.address == h.target;
@@ -523,6 +523,326 @@ void TestText() {
     DrawText(graphics, 5, 6, "a longer text with | and \\ and \xC3\xA9", 0x80112233);
     CHECK(g_drawn == "a longer text with ! and / and ??");
 }
+
+int __fastcall FontCharWidth(void*, void*, int c, int) { return (c & 255) == 'i' ? 4 : 10; }
+int g_buttonStyle = -1;
+void __cdecl ButtonColors(int style) { g_buttonStyle = style; }
+void TestFonts() {
+    void* vtable[16] = {};
+    vtable[0x28 / 4] = reinterpret_cast<void*>(&FontDraw);
+    vtable[0x24 / 4] = reinterpret_cast<void*>(&FontCharWidth);
+    struct { void* vt; int ascent; } medium = {vtable, 14}, button = {vtable, 19};
+    alignas(8) uint8_t graphics[0x80] = {};
+    *reinterpret_cast<void**>(kFont) = &medium;
+    // A font of another kind: guess, never call an unknown routine.
+    CHECK(TextWidth("four") == 44 && TextWidth("") == 0);
+    vtable[0x1C / 4] = reinterpret_cast<void*>(kStringWidth);   // the game's own routine
+    CHECK(TextWidth("fits") == 34 && TextWidth(std::string(40, 'i')) == 160);
+
+    // Not loaded: the medium font stands in, and the button font's data stays alone.
+    void** global = reinterpret_cast<void**>(0x650308);
+    *global = nullptr;
+    Redirect(kButtonColors, reinterpret_cast<void*>(&ButtonColors));
+    DrawText(graphics, 5, 6, "Host", 0x80112233, TextSize::ButtonOver);
+    CHECK(g_drawn == "Host" && g_textY == 20 && g_buttonStyle == -1);
+    *global = &button;
+    DrawText(graphics, 5, 6, "Join", 0x80112233, TextSize::ButtonOver);
+    CHECK(g_drawn == "Join" && g_textY == 25 && g_buttonStyle == 4);
+    DrawText(graphics, 5, 6, "On", 0x80112233, TextSize::ToggleOn);
+    CHECK(g_buttonStyle == 0x10);
+    g_buttonStyle = -1;
+    DrawText(graphics, 5, 6, "x", 0x80112233);
+    CHECK(g_buttonStyle == -1);
+    *global = nullptr;
+}
+
+struct ArtCall { char how; void* image; GRect from, to; int colorize, r, a; };
+std::vector<ArtCall> g_art;
+void LogArt(char how, void* g, void* image, const GRect& from, const GRect& to) {
+    g_art.push_back({how, image, from, to, At<uint8_t>(g, 0x48), At<int>(g, 0x30), At<int>(g, 0x3C)});
+}
+void __fastcall ImagePart(void* g, void*, void* image, int x, int y, const GRect* from) {
+    LogArt('p', g, image, *from, {x, y, 0, 0});
+}
+void __fastcall ImageScaled(void* g, void*, void* image, const GRect* to, const GRect* from) {
+    LogArt('s', g, image, *from, *to);
+}
+void __fastcall ImageBox(void* g, void*, const GRect* from, const GRect* to, void* image) {
+    LogArt('b', g, image, *from, *to);
+}
+void TestArt() {
+    Redirect(kDrawImagePart, reinterpret_cast<void*>(&ImagePart));
+    Redirect(kDrawImageScaled, reinterpret_cast<void*>(&ImageScaled));
+    Redirect(kDrawImageBox, reinterpret_cast<void*>(&ImageBox));
+    alignas(8) uint8_t g[0x80] = {};
+    const auto image = [](int w, int h) {
+        std::vector<uint8_t> i(0x40);
+        At<int>(i.data(), 0x24) = w; At<int>(i.data(), 0x28) = h;
+        return i;
+    };
+    const auto same = [](const GRect& a, const GRect& b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; };
+    std::vector<uint8_t> dialog = image(246, 249), button = image(171, 102), peg = image(20, 160), blind = image(20, 160);
+
+    // Nothing loaded: no picture, no call.
+    for (const Picture& p : kPictures) *reinterpret_cast<void**>(p.global) = nullptr;
+    *reinterpret_cast<void**>(kColorBlindPegs) = nullptr;
+    for (int i = 0; i <= static_cast<int>(Art::Ball); ++i) CHECK(!DrawArt(g, static_cast<Art>(i), 0, 0, 0, 200, 200));
+    CHECK(g_art.empty());
+
+    *reinterpret_cast<void**>(0x650108) = dialog.data();
+    CHECK(DrawArt(g, Art::Dialog, 0, 10, 20, 460, 344));
+    CHECK(g_art.size() == 1 && g_art[0].how == 'b' && g_art[0].image == dialog.data() && g_art[0].colorize == 0);
+    CHECK(same(g_art[0].from, {0, 0, 246, 249}) && same(g_art[0].to, {10, 20, 460, 344}));
+    CHECK(!DrawArt(g, Art::Dialog, 0, 10, 20, 163, 344) && !DrawArt(g, Art::Dialog, 0, 10, 20, 460, 165));
+    CHECK(!DrawArt(g, Art::Dialog, 1, 10, 20, 460, 344) && !DrawArt(nullptr, Art::Dialog, 0, 10, 20, 460, 344));
+    At<int>(dialog.data(), 0x24) = 300;                 // another picture than the one we know
+    CHECK(!DrawArt(g, Art::Dialog, 0, 10, 20, 460, 344) && g_art.size() == 1);
+
+    *reinterpret_cast<void**>(0x64FF88) = button.data();
+    CHECK(DrawArt(g, Art::Button, 2, 0, 0, 114, 34, 0x5AFFFFFF));
+    CHECK(same(g_art.back().from, {0, 68, 171, 34}) && g_art.back().colorize == 1 && g_art.back().r == 255 && g_art.back().a == 0x5A);
+    CHECK(At<uint8_t>(g, 0x48) == 0);                   // coloring is off again
+    CHECK(!DrawArt(g, Art::Button, 3, 0, 0, 114, 34) && !DrawArt(g, Art::Button, -1, 0, 0, 114, 34));
+    CHECK(!DrawArt(g, Art::Button, 0, 0, 0, 113, 34) && !DrawArt(g, Art::Button, 0, 0, 0, 114, 40));
+
+    *reinterpret_cast<void**>(0x650550) = peg.data();
+    *reinterpret_cast<void**>(kColorBlindPegs) = blind.data();
+    const uint8_t setting = *reinterpret_cast<uint8_t*>(kColorBlind);
+    *reinterpret_cast<uint8_t*>(kColorBlind) = 0;
+    CHECK(DrawArt(g, Art::Peg, 1, 5, 6, 20, 20) && g_art.back().how == 'p' && g_art.back().image == peg.data());
+    CHECK(same(g_art.back().from, {0, 20, 20, 20}) && g_art.back().to.x == 5 && g_art.back().to.y == 6);
+    *reinterpret_cast<uint8_t*>(kColorBlind) = 1;
+    CHECK(DrawArt(g, Art::Peg, 3, 5, 6, 14, 14) && g_art.back().how == 's' && g_art.back().image == blind.data());
+    CHECK(same(g_art.back().to, {5, 6, 14, 14}) && same(g_art.back().from, {0, 60, 20, 20}));
+    *reinterpret_cast<uint8_t*>(kColorBlind) = setting;
+    for (const Picture& p : kPictures) *reinterpret_cast<void**>(p.global) = nullptr;
+}
+
+int g_sample = -1;
+void __fastcall PlaySample(void* app, void*, int id) { CHECK(app == App()); g_sample = id; }
+void TestMouseAndSound() {
+    World w(10, false);
+    Load(w, 3);
+    uint8_t widgets[0x100] = {};
+    At<void*>(w.A(), 0x320) = widgets;
+    int x = 0, y = 0;
+    CHECK(!MouseToScreen(5, 5, x, y));                  // not set up yet
+    At<GRect>(widgets, 0xBC) = {0, 0, 800, 600};
+    At<GRect>(widgets, 0xCC) = {0, 0, 800, 600};        // plain window
+    CHECK(MouseToScreen(123, 456, x, y) && x == 123 && y == 456);
+    At<GRect>(widgets, 0xCC) = {240, 0, 1440, 1080};    // borderless 1080p
+    CHECK(MouseToScreen(240, 0, x, y) && x == 0 && y == 0);
+    CHECK(MouseToScreen(960, 540, x, y) && x == 400 && y == 300);
+    CHECK(MouseToScreen(100, 540, x, y) && x < 0);      // on a side bar
+    At<void*>(w.A(), 0x320) = nullptr;
+    CHECK(!MouseToScreen(5, 5, x, y));
+
+    Redirect(kPlaySample, reinterpret_cast<void*>(&PlaySample));
+    int& id = *reinterpret_cast<int*>(kClickSound);
+    id = 0; PlayClick(); CHECK(g_sample == -1);         // sounds not loaded
+    id = 21; PlayClick(); CHECK(g_sample == 21);
+
+    CHECK(!FeverShowing());
+    At<uint8_t>(w.L(), 0xF6) = 1;
+    CHECK(FeverShowing());
+    At<int>(w.L(), 4) = LevelDone;
+    CHECK(!FeverShowing());
+    TakeLog();
+}
+
+// The main menu's Duel button. The game's own drawing and click routines are stubs, so
+// that the test sees exactly what reaches them.
+int g_duelDraws = 0, g_clickedId = -1;
+void* g_clickedOn = nullptr;
+void __fastcall OwnDraw(void*, void*, void* g) { ++g_duelDraws; At<int>(g, 0x30) = 7; }
+void __fastcall OwnDepress(void* listener, void*, int id) { g_clickedOn = listener; g_clickedId = id; }
+struct Letter { std::string text; int x, y, r, g, b, a, clipTop, clipBottom; };
+std::vector<Letter> g_letters;
+void __fastcall LetterDraw(void*, void*, void* g, int x, int y, const GString* s, const int* c, void*) {
+    const GRect clip = At<GRect>(g, 0x20);
+    g_letters.push_back({std::string(s->capacity >= 16 ? s->outside : s->inside, s->size), x, y, c[0], c[1], c[2], c[3], clip.y, clip.y + clip.h});
+}
+
+std::string g_installError;
+void TestMenuButtonInstall(const std::vector<uint8_t>& good) {
+    auto* image = reinterpret_cast<uint8_t*>(kImageBase);
+    std::string error;
+    // Any byte that differs: nothing is hooked, Duel stays Peggle's.
+    for (const Signature& s : kMenuSignatures) {
+        uint8_t& byte = image[s.address - kImageBase + 9];
+        byte ^= 1; error.clear();
+        CHECK(!InstallMenuButton(error) && !error.empty());
+        byte ^= 1;
+        CHECK(memcmp(image, good.data(), good.size()) == 0);
+    }
+    CHECK(InstallMenuButton(error));
+    for (const Hook& h : g_menuHooks) CHECK(image[h.target - kImageBase] == 0xE9 && *h.original && h.enabled);
+    UninstallMenuButton();
+    CHECK(memcmp(image, good.data(), good.size()) == 0);
+}
+
+void TestMenuButton() {
+    std::string error;
+    CHECK(InstallMenuButton(error));
+    // Stand-ins for what the trampolines would run.
+    const auto realDraw = std::exchange(oDrawButton, &OwnDraw);
+    const auto realDepress = std::exchange(oMenuDepress, &OwnDepress);
+    Redirect(kDrawImageScaled, reinterpret_cast<void*>(&ImageScaled));
+
+    alignas(8) uint8_t app[0x900] = {}, menu[0x140] = {}, duel[0x160] = {}, other[0x160] = {}, g[0x80] = {};
+    std::vector<uint8_t> picture(0x40), another(0x40), panel(0x40);
+    At<int>(panel.data(), 0x24) = 264; At<int>(panel.data(), 0x28) = 600;
+    At<int>(picture.data(), 0x24) = 199; At<int>(picture.data(), 0x28) = 230;
+    At<int>(another.data(), 0x24) = 199; At<int>(another.data(), 0x28) = 230;
+    void* vtable[16] = {};
+    vtable[0x28 / 4] = reinterpret_cast<void*>(&LetterDraw);
+    struct { void* vt; int ascent; } font = {vtable, 35};
+    void* const before = App();
+    void* const oldPicture = *reinterpret_cast<void**>(kDuelPicture);
+    void* const oldFont = *reinterpret_cast<void**>(kDuelFont);
+    void* const oldPanel = *reinterpret_cast<void**>(kMenuPanel);
+    *reinterpret_cast<void**>(kMenuPanel) = panel.data();
+    *reinterpret_cast<void**>(kAppPtr) = app;
+    *reinterpret_cast<void**>(kDuelPicture) = picture.data();
+    *reinterpret_cast<void**>(kDuelFont) = &font;
+    At<void*>(app, 0x7CC) = menu;
+    At<uint32_t>(menu, 0) = kMainMenuVtable;
+    At<int>(menu, 0x38) = 800; At<int>(menu, 0x3C) = 600;
+    At<void*>(menu, 0x9C) = duel;
+    for (uint8_t* b : {duel, other}) {  // as read from the running game
+        At<void*>(b, 0x14) = menu;
+        At<GRect>(b, 0x30) = {577, 314, 199, 115};
+        At<GRect>(b, 0xC0) = {0, 0, 1, 0};
+        At<GRect>(b, 0xD0) = At<GRect>(b, 0xE0) = {0, 0, 199, 115};
+        At<uint8_t>(b, 0x148) = At<uint8_t>(b, 0x159) = 1;
+    }
+    At<void*>(duel, 0x120) = picture.data(); At<void*>(other, 0x120) = another.data();
+    void* const listener = menu + 0x88;
+
+    // Through the hooked addresses, as the game calls them.
+    const auto press = [&](void* on, int id) {
+        g_clickedId = -1; g_clickedOn = nullptr;
+        Call(kMenuDepress, on, id);
+        return g_clickedId == id && g_clickedOn == on;      // did it reach Peggle?
+    };
+    At<GRect>(g, 0x20) = {10, 20, 700, 500};
+    At<int>(g, 0x30) = 1; At<int>(g, 0x3C) = 4;
+    std::vector<uint8_t> asFound;
+    const auto draw = [&](void* button) {
+        g_art.clear(); g_letters.clear(); g_duelDraws = 0;
+        asFound.assign(g, g + sizeof g);
+        Call(kDrawButton, button, static_cast<void*>(g));
+    };
+
+    // The word was never changed: Duel is Peggle's, and so is our menu entry.
+    CHECK(press(listener, 2) && !TakeMenuClick() && !CanOpenDuel());
+
+    // Other buttons, and this one while something is missing, draw as always.
+    draw(other); CHECK(g_duelDraws == 1 && g_art.empty() && g_letters.empty() && !g_duelRenamed);
+    *reinterpret_cast<void**>(kDuelFont) = nullptr;
+    draw(duel); CHECK(g_duelDraws == 1 && g_art.empty() && !g_duelRenamed);
+    *reinterpret_cast<void**>(kDuelFont) = &font;
+    At<int>(picture.data(), 0x28) = 115;
+    draw(duel); CHECK(g_duelDraws == 1 && g_art.empty() && !g_duelRenamed);
+    At<int>(picture.data(), 0x28) = 230;
+    for (uint32_t flag : {0x101, 0x56}) {
+        At<uint8_t>(duel, flag) = 1; draw(duel); At<uint8_t>(duel, flag) = 0;
+        CHECK(g_duelDraws == 1 && g_art.empty() && g_letters.empty());
+    }
+    // Not this menu's button, no panel, or a normal look of its own: also Peggle's.
+    const auto left = [&](uint8_t* base, uint32_t offset, int value) {
+        const int old = At<int>(base, offset);
+        At<int>(base, offset) = value; draw(duel); At<int>(base, offset) = old;
+        return g_duelDraws == 1 && g_art.empty() && g_letters.empty() && !g_duelRenamed;
+    };
+    CHECK(left(menu, 0x9C, 0) && left(menu, 0, 0x5FA000) && left(duel, 0x14, 0) && left(duel, 0xCC, 115));
+    CHECK(left(panel.data(), 0x24, 200) && left(duel, 0x30, 700) && left(duel, 0x30, 500) && left(duel, 0x34, 500));
+    *reinterpret_cast<void**>(kMenuPanel) = nullptr;
+    draw(duel); CHECK(g_duelDraws == 1 && g_art.empty() && !g_duelRenamed);
+    *reinterpret_cast<void**>(kMenuPanel) = panel.data();
+    CHECK(press(listener, 2) && !TakeMenuClick());
+
+    // The normal look: the game draws nothing but the panel, whose word is covered and written.
+    const auto word = [&] {
+        std::string s;
+        for (size_t i = g_letters.size() - 11; i < g_letters.size(); ++i) s += g_letters[i].text;
+        return s;
+    };
+    const auto rows = [&](const std::vector<uint8_t>& from, int y) {
+        return std::all_of(g_art.begin(), g_art.end(), [&](const ArtCall& c) { return c.image == from.data() && c.from.y == y; });
+    };
+    draw(duel);
+    CHECK(g_duelDraws == 1 && g_duelRenamed && word() == "MULTIPLAYeR");
+    CHECK(g_art.size() == 46 && rows(panel, 314 + 32) && g_art[0].a == 255);
+    CHECK(g_art[0].from.x == 41 + 58 && g_art[1].from.x == 41 + 152);  // the glass beside the word
+    CHECK(memcmp(g, asFound.data(), sizeof g) == 0);               // clip, color, font, modes as found
+    int right = 0;
+    for (const ArtCall& c : g_art) {
+        CHECK(c.to.x >= 60 && c.to.x + c.to.w <= 152 && c.to.y == 32 && c.to.h == 54);
+        right = std::max(right, c.to.x + c.to.w);
+    }
+    CHECK(right == 152);
+    for (const Letter& l : g_letters) CHECK(l.x >= 14 && l.x <= 162 && l.y >= 76 && l.y <= 84);
+    const Letter& last = g_letters.back();                          // clipped into the button's own clip
+    CHECK(last.clipTop >= 20 && last.clipBottom <= 520 && last.clipBottom > last.clipTop);
+    const size_t calls = g_letters.size();
+    CHECK(calls == 11u * (8 + 8 + 6));
+
+    // Lighting up: the panel, then the button's picture as strong as the game draws it. Then hover, then pressed.
+    At<double>(duel, 0x108) = 0.5; draw(duel);
+    CHECK(g_art.size() == 92 && g_art[0].image == panel.data() && g_art[0].from.y == 346 && g_art[0].a == 255);
+    CHECK(g_art[46].image == picture.data() && g_art[46].from.x == 58 && g_art[46].from.y == 32);
+    for (size_t i = 46; i < 92; i += 2) {                           // together exactly as strong as the button
+        const double both = 1 - (1 - g_art[i].a / 255.0) * (1 - g_art[i + 1].a / 255.0);
+        CHECK(std::abs(both - 127 / 255.0) < 0.01);
+    }
+    CHECK(word() == "MULTIPLAYeR" && g_letters.back().a == 255 && g_letters.size() == calls);
+    At<double>(duel, 0x108) = 1; draw(duel); CHECK(g_art.size() == 46 && rows(picture, 32));
+    At<double>(duel, 0x108) = 0; At<uint8_t>(duel, 0x59) = 1; draw(duel); CHECK(g_art.size() == 46 && rows(picture, 32));
+    At<uint8_t>(duel, 0x58) = 1; draw(duel); CHECK(g_art.size() == 46 && rows(picture, 32));
+    At<int>(duel, 0xE4) = 115; draw(duel); CHECK(g_art.size() == 46 && rows(picture, 147));   // the bright half
+    At<int>(duel, 0xE4) = 0;
+    At<int>(g, 0x44) = 1; draw(duel);                              // the pass that adds light
+    CHECK(g_art.size() == 46 + 46 && word() == "MULTIPLAYeR" && At<int>(g, 0x44) == 1);
+    At<int>(g, 0x44) = 0; At<uint8_t>(duel, 0x58) = At<uint8_t>(duel, 0x59) = 0;
+
+    // Only that click is ours. Every other id goes through, as does id 2 from another screen.
+    CHECK(!press(listener, 2) && g_clickedId == -1 && TakeMenuClick() && !TakeMenuClick());
+    for (int id = -1; id <= 12; ++id) if (id != 2) CHECK(press(listener, id) && !TakeMenuClick());
+    CHECK(press(other, 2) && !TakeMenuClick());
+
+    // Anything else on screen, or another kind of menu: Peggle's.
+    const auto passes = [&](uint8_t* base, uint32_t offset, int value) {
+        const int old = At<int>(base, offset);
+        At<int>(base, offset) = value;
+        const bool theirs = press(listener, 2) && !TakeMenuClick() && !CanOpenDuel();
+        At<int>(base, offset) = old;
+        return theirs && !press(listener, 2) && TakeMenuClick();
+    };
+    for (uint32_t screen : {0x7B8, 0x7BC, 0x7C0, 0x7C4, 0x7C8, 0x7D0, 0x7D4, 0x7D8}) CHECK(passes(app, screen, 1)); // 7B8: a level
+    CHECK(passes(app, 0x32C, 1) && passes(menu, 0, 0x5FA000) && passes(app, 0x7CC, 0));
+
+    // Peggle's own Duel, from our menu: the original routine, not our detour.
+    CHECK(CanOpenDuel());
+    const auto closed = [&](uint32_t offset, int value) {
+        At<int>(menu, offset) = value;
+        g_clickedId = -1; OpenDuel();
+        const bool no = !CanOpenDuel() && g_clickedId == -1;
+        At<int>(menu, offset) = 0;
+        return no && CanOpenDuel();
+    };
+    CHECK(closed(0x30, 640) && closed(0x34, -1) && closed(0xC4, 10) && closed(0xEC, 5)); // sliding, certificate
+    g_clickedId = -1; OpenDuel();
+    CHECK(g_clickedId == 2 && g_clickedOn == listener && !TakeMenuClick());
+
+    *reinterpret_cast<void**>(kAppPtr) = nullptr;                  // still loading
+    CHECK(press(listener, 2) && !CanOpenDuel());
+    *reinterpret_cast<void**>(kAppPtr) = before;
+    *reinterpret_cast<void**>(kDuelPicture) = oldPicture;
+    *reinterpret_cast<void**>(kDuelFont) = oldFont;
+    *reinterpret_cast<void**>(kMenuPanel) = oldPanel;
+    oDrawButton = realDraw; oMenuDepress = realDepress;
+}
 // Heaps and system files often land on 0x400000 while a process starts. So start
 // this program again, paused, and reserve the addresses before anything else can.
 int RunWithReservedImage() {
@@ -573,6 +893,9 @@ int main(int argc, char** argv) {
 
     TestCheckImage(good);
     TestInstall(good);
+    Uninstall();
+    TestMenuButtonInstall(good);
+    CHECK(Install(TestEvents(), g_installError));
 
     // The snapshot's heap and imports belong to another process.
     Redirect(0x59C159, reinterpret_cast<void*>(&GameNew));
@@ -593,7 +916,12 @@ int main(int argc, char** argv) {
     TestMatchRules();
     TestOrdinaryGame();
     TestText();
+    TestFonts();
+    TestArt();
+    TestMouseAndSound();
+    TestMenuButton();
     Uninstall();
+    for (const Hook& h : g_menuHooks) CHECK(!h.enabled && memcmp(reinterpret_cast<void*>(h.target), good.data() + (h.target - kImageBase), 5) == 0);
     for (const Hook& h : g_hooks) CHECK(!h.enabled && memcmp(reinterpret_cast<void*>(h.target), good.data() + (h.target - kImageBase), 5) == 0);
     printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

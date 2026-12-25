@@ -44,6 +44,12 @@ constexpr uint32_t kAppPtr = 0x687394;
 constexpr uint32_t kRng = 0x686840;         // MT19937: 624 words + index
 constexpr size_t kRngSize = 0x9C4;
 constexpr uint32_t kFont = 0x64FFFC;        // FONT_OVERLOAD12OUTLINE
+constexpr uint32_t kColorBlind = 0x650A55;  // bool: use the pegs with symbols
+constexpr uint32_t kClickSound = 0x6502C4;  // SOUND_BUTTON1
+constexpr uint32_t kMainMenuVtable = 0x5FA4FC;
+constexpr uint32_t kDuelPicture = 0x650154; // IMAGE_MM_DUEL, used by that button only
+constexpr uint32_t kMenuPanel = 0x650518;   // IMAGE_MM_RIGHT, with all four words painted on it
+constexpr uint32_t kDuelFont = 0x64FFA4;    // FONT_OVERLOAD24: the letters of that picture, without outline
 
 // Hooked.
 constexpr uint32_t kUpdateFrames = 0x42D2D0;
@@ -90,7 +96,17 @@ constexpr uint32_t kSetColor = 0x4CC9E0;
 constexpr uint32_t kSetDrawMode = 0x4CCA20;
 constexpr uint32_t kFillRect = 0x4D7470;
 constexpr uint32_t kDrawString = 0x4CCFD0;
+constexpr uint32_t kStringWidth = 0x4DC540;
+constexpr uint32_t kButtonColors = 0x40B570;
+constexpr uint32_t kSetColorize = 0x4CCA40;
+constexpr uint32_t kDrawImagePart = 0x4D7810;
+constexpr uint32_t kDrawImageScaled = 0x4D7B90;
+constexpr uint32_t kDrawImageBox = 0x4DD3F0;
+constexpr uint32_t kPlaySample = 0x52AA10;
 constexpr uint32_t kMarkAllDirty = 0x541F50;
+constexpr uint32_t kClipRect = 0x4D7D70;            // these three: see InstallMenuButton
+constexpr uint32_t kMenuDepress = 0x4AFD20;
+constexpr uint32_t kDrawButton = 0x5469E0;
 
 // LogicMgr states.
 enum State { PreShot = 1, TotalMiss = 4, LevelDone = 5, PostPostShot = 6, CharacterDialog = 9 };
@@ -149,6 +165,13 @@ const Signature kSignatures[] = {
     {kSetDrawMode, "\x55\x8B\xEC\x8B\x45\x08\x89\x41\x44\x5D\xC2\x04\x00\xCC\xCC\xCC"},
     {kFillRect, "\x55\x8B\xEC\x83\xEC\x20\x56\x8B\xF1\x83\x7E\x3C\x00\x74\x4E\xD9"},
     {kDrawString, "\x55\x8B\xEC\x8B\xC1\x83\x78\x40\x00\x74\x21\x8B\x48\x40\x8B\x11"},
+    {kStringWidth, "\x55\x8B\xEC\x83\xEC\x0C\x53\x8B\x5D\x08\x8B\x43\x14\x56\x57\x8B"},
+    {kButtonColors, "\x55\x8B\xEC\x6A\xFF\x68\x7E\xD2\x5B\x00\x64\xA1\x00\x00\x00\x00"},
+    {kSetColorize, "\x55\x8B\xEC\x8A\x45\x08\x88\x41\x48\x5D\xC2\x04\x00\xCC\xCC\xCC"},
+    {kDrawImagePart, "\x55\x8B\xEC\x83\xEC\x28\x53\x56\x57\x8B\x7D\x14\x8B\x57\x08\x8B"},
+    {kDrawImageScaled, "\x55\x8B\xEC\x83\xEC\x10\x53\x56\x8B\xF1\xD9\x46\x08\x57\x8B\x7D"},
+    {kDrawImageBox, "\x55\x8B\xEC\x6A\xFF\x68\xD1\x70\x5C\x00\x64\xA1\x00\x00\x00\x00"},
+    {kPlaySample, "\x55\x8B\xEC\x83\xB9\xB4\x04\x00\x00\x00\x74\x22\x8B\x89\xB4\x04"},
     {kMarkAllDirty, "\x53\x56\x8B\xF1\x8B\x06\x8B\x50\x44\x57\xFF\xD2\x8B\x46\x08\x8D"},
 };
 
@@ -579,6 +602,21 @@ Hook g_hooks[] = {
 };
 #undef PVP_HOOK
 
+void DisableHook(Hook& h) {
+    // If someone hooked on top of us, restoring the bytes would cut them
+    // off. Our function then stays as a harmless pass-through.
+    if (h.enabled && memcmp(reinterpret_cast<void*>(h.target), h.patched, 5) == 0 &&
+        MH_DisableHook(reinterpret_cast<void*>(h.target)) == MH_OK)
+        h.enabled = false;
+}
+
+bool Matches(const Signature& s, const uint8_t* code) {
+    // Another mod's hook replaces the first five bytes with a jump. That
+    // is fine to share; the rest must still be the function we expect.
+    const size_t skip = code[0] == 0xE9 ? 5 : 0;
+    return memcmp(code + skip, s.bytes + skip, kSignatureSize - skip) == 0;
+}
+
 bool ImageIsMapped() {
     for (uint32_t a = kImageBase; a < kImageBase + kImageSize;) {
         MEMORY_BASIC_INFORMATION m;
@@ -590,6 +628,8 @@ bool ImageIsMapped() {
 }
 
 } // namespace
+
+void UninstallMenuButton();
 
 // Exposed for tests/test_game.cpp. `image` is the game as laid out in memory.
 bool CheckImage(const uint8_t* image, std::string& error) {
@@ -605,11 +645,7 @@ bool CheckImage(const uint8_t* image, std::string& error) {
         return false;
     }
     for (const Signature& s : kSignatures) {
-        const uint8_t* code = image + (s.address - kImageBase);
-        // Another mod's hook replaces the first five bytes with a jump. That
-        // is fine to share; the rest must still be the function we expect.
-        const size_t skip = code[0] == 0xE9 ? 5 : 0;
-        if (memcmp(code + skip, s.bytes + skip, kSignatureSize - skip) != 0) {
+        if (!Matches(s, image + (s.address - kImageBase))) {
             char text[80];
             wsprintfA(text, "Peggle's code is different from version 1.01 (at %X).", s.address);
             error = text;
@@ -622,13 +658,8 @@ bool CheckImage(const uint8_t* image, std::string& error) {
 void Uninstall() {
     g_events = Events();
     g_matchMode = g_inputLocked = g_drewOverlay = false;
-    for (Hook& h : g_hooks) {
-        // If someone hooked on top of us, restoring the bytes would cut them
-        // off. Our function then stays as a harmless pass-through.
-        if (h.enabled && memcmp(reinterpret_cast<void*>(h.target), h.patched, 5) == 0 &&
-            MH_DisableHook(reinterpret_cast<void*>(h.target)) == MH_OK)
-            h.enabled = false;
-    }
+    for (Hook& h : g_hooks) DisableHook(h);
+    UninstallMenuButton();
     // Trampolines are kept: the game may still be running inside one.
 }
 
@@ -692,6 +723,9 @@ bool CanModifyBoard() {
 }
 
 bool ReadBoard(BoardState& out) { return ReadBoardFrom(Logic(), out); }
+
+// For coop.cpp.
+bool IsMatchLogic(void* logic) { return OwnedLogic(logic); }
 
 int ConvertBlueToOrange(int count, uint32_t seed) {
     if (count <= 0 || !CanModifyBoard()) return 0;
@@ -783,6 +817,62 @@ void SetColor(void* g, uint32_t argb) {
                       static_cast<int>(argb & 255), static_cast<int>(argb >> 24)};
     Call(kSetColor, g, &c);                 // copies it
 }
+
+// Text the game can draw: its string type, without characters its fonts lack.
+struct GameText {
+    explicit GameText(const std::string& s) : text(s) {
+        for (char& c : text) {
+            if (c == '\\') c = '/';
+            else if (c == '|') c = '!';
+            else if (c < 32 || c > 126) c = '?';
+        }
+        string.size = static_cast<uint32_t>(text.size());
+        if (string.size < sizeof string.inside) {
+            memcpy(string.inside, text.data(), string.size);
+            string.capacity = sizeof string.inside - 1;
+        } else {
+            string.outside = text.c_str();
+            string.capacity = string.size;
+        }
+    }
+    GameText(const GameText&) = delete;
+    GameText& operator=(const GameText&) = delete;
+    std::string text;
+    GString string = {};
+};
+
+// In the order of TextSize. `style` picks the button font's colors.
+struct FontInfo { uint32_t global; int style; };
+const FontInfo kFonts[] = {
+    {0x6503EC, -1},     // FONT_OVERLOAD10OUTLINE
+    {kFont, -1},
+    {0x650178, -1},     // FONT_PLAINOUTLINE
+    {0x650330, -1},     // FONT_OVERLOAD16OUTLINE
+    {0x6501D0, -1},     // FONT_OVERLOAD24OUTLINE
+    {0x64FFD4, -1},     // FONT_OVERLOAD24GRAD1
+    {0x650308, 3}, {0x650308, 4}, {0x650308, 5},            // FONT_BUTTON
+    {0x650308, 0x0D}, {0x650308, 0x0F}, {0x650308, 0x10},
+};
+bool IsButtonFont(TextSize size) { return kFonts[static_cast<size_t>(size)].style >= 0; }
+// Null until loading finishes; the medium font stands in for a missing one.
+void* FontFor(TextSize size) {
+    void* font = *reinterpret_cast<void**>(kFonts[static_cast<size_t>(size)].global);
+    return font ? font : *reinterpret_cast<void**>(kFont);
+}
+
+struct GRect { int x, y, w, h; };
+// In the order of Art.
+struct Picture { uint32_t global; int w, h, rows; bool sliced; };
+const Picture kPictures[] = {
+    {0x650108, 246, 249, 1, true},      // IMAGE_DLG_DIALOGBOX
+    {0x65014C, 60, 60, 1, true},        // IMAGE_DLG_BLUEFRAME
+    {0x6500E4, 33, 33, 1, true},        // IMAGE_DLG_TEXTRECT
+    {0x64FF88, 171, 102, 3, true},      // IMAGE_DLG_BUTTON3
+    {0x650490, 120, 81, 3, true},       // IMAGE_DLG_BUTTON2
+    {0x650550, 20, 160, 8, false},      // IMAGE_BALLPEG
+    {0x64FFE8, 20, 20, 1, false},       // IMAGE_INT_BALL
+};
+constexpr uint32_t kColorBlindPegs = 0x650564;  // IMAGE_BALLPEGCB
 } // namespace
 
 void FillRect(void* g, int x, int y, int w, int h, uint32_t argb) {
@@ -792,28 +882,289 @@ void FillRect(void* g, int x, int y, int w, int h, uint32_t argb) {
     Call(kFillRect, g, x, y, w, h);
 }
 
-void DrawText(void* g, int x, int y, const std::string& s, uint32_t argb) {
+void DrawText(void* g, int x, int y, const std::string& s, uint32_t argb, TextSize size) {
     ++g_drawCalls;
-    void* font = *reinterpret_cast<void**>(kFont);  // null until loading finishes
+    void* font = FontFor(size);
     if (!g || !font || s.empty()) return;
-    std::string text = s;
-    for (char& c : text) {                  // characters this font does not have
-        if (c == '\\') c = '/';
-        else if (c == '|') c = '!';
-        else if (c < 32 || c > 126) c = '?';
-    }
-    GString gs = {};
-    gs.size = static_cast<uint32_t>(text.size());
-    if (gs.size < sizeof gs.inside) {
-        memcpy(gs.inside, text.data(), gs.size);
-        gs.capacity = sizeof gs.inside - 1;
-    } else {
-        gs.outside = text.c_str();
-        gs.capacity = gs.size;
-    }
+    const GameText text(s);
+    if (IsButtonFont(size) && font == *reinterpret_cast<void**>(kFonts[static_cast<size_t>(TextSize::Button)].global))
+        reinterpret_cast<void(__cdecl*)(int)>(kButtonColors)(kFonts[static_cast<size_t>(size)].style);
     Call(kSetFont, g, font);
     SetColor(g, argb);
-    Call(kDrawString, g, static_cast<const GString*>(&gs), x, y + At<int>(font, 4)); // baseline
+    Call(kDrawString, g, &text.string, x, y + At<int>(font, 4)); // baseline
+}
+
+int TextWidth(const std::string& s, TextSize size) {
+    if (s.empty()) return 0;
+    void* font = FontFor(size);
+    // Only the measuring routine we have checked. Without it, guess wide.
+    if (!font || (*static_cast<uint32_t**>(font))[0x1C / 4] != kStringWidth)
+        return static_cast<int>(s.size()) * (size == TextSize::Title || size == TextSize::Huge ? 18 : 11);
+    const GameText text(s);
+    return Call<int>(kStringWidth, font, &text.string);
+}
+
+bool DrawArt(void* g, Art art, int row, int x, int y, int w, int h, uint32_t tint) {
+    const Picture& p = kPictures[static_cast<size_t>(art)];
+    uint32_t global = p.global;
+    if (art == Art::Peg && *reinterpret_cast<uint8_t*>(kColorBlind)) global = kColorBlindPegs;
+    // Read again every time: the game may reload its pictures.
+    void* image = *reinterpret_cast<void**>(global);
+    if (!g || !image || At<int>(image, 0x24) != p.w || At<int>(image, 0x28) != p.h) return false;
+    if (row < 0 || row >= p.rows || w <= 0 || h <= 0) return false;
+    const int rowH = p.h / p.rows;
+    // The game keeps the corners (a third each) and repeats the rest, so a target
+    // smaller than two corners comes out wrong, and so does a button of another height.
+    if (p.sliced && (w < p.w / 3 * 2 || h < rowH / 3 * 2 || (p.rows > 1 && h != rowH))) return false;
+
+    ++g_drawCalls;
+    const GRect from = {0, row * rowH, p.w, rowH}, to = {x, y, w, h};
+    const bool tinted = tint != 0xFFFFFFFF;
+    Call(kSetColorize, g, static_cast<int>(tinted)); // without it pictures ignore the color
+    if (tinted) SetColor(g, tint);
+    if (p.sliced) Call(kDrawImageBox, g, &from, &to, image);
+    else if (w == p.w && h == rowH) Call(kDrawImagePart, g, image, x, y, &from);
+    else Call(kDrawImageScaled, g, image, &to, &from);
+    Call(kSetColorize, g, 0);
+    return true;
+}
+
+void PlayClick() {
+    const int id = *reinterpret_cast<int*>(kClickSound);
+    if (App() && id > 0) Call(kPlaySample, App(), id);
+}
+
+// The same arithmetic as the game's own mouse mapping (53E3F0), which the display
+// mod adjusts too. Only reads, so it is safe inside the window procedure.
+bool MouseToScreen(int clientX, int clientY, int& x, int& y) {
+    void* widgets = App() ? At<void*>(App(), 0x320) : nullptr;
+    if (!widgets) return false;
+    const GRect to = At<GRect>(widgets, 0xBC), from = At<GRect>(widgets, 0xCC);
+    if (from.w <= 0 || from.h <= 0) return false;
+    x = MulDiv(clientX - from.x, to.w, from.w) + to.x;
+    y = MulDiv(clientY - from.y, to.h, from.h) + to.y;
+    return true;
+}
+
+bool FeverShowing() {
+    void* logic = Logic();
+    return logic && Owned(Board()) && At<uint8_t>(logic, 0xF6) && StateOf(logic) != LevelDone;
+}
+
+// ------------------------------------------------------------- the main menu's Duel button
+// The word is painted twice: on the menu's right panel, which is all there is to see
+// while the button is not lit, and on the button's own picture, drawn over the panel
+// when it is. So the button draws itself as always, and then we cover the word with
+// the glass from either side of it, taken from whichever picture shows, and write our
+// own. That keeps its place, its looks, its sound and the way it moves with the menu.
+namespace {
+const Signature kMenuSignatures[] = {
+    {kClipRect, "\x55\x8B\xEC\x83\xEC\x20\x56\x8B\xF1\xD9\x46\x08\xDA\x45\x08\xE8"},
+    {kMenuDepress, "\x55\x8B\xEC\x6A\xFF\x68\x18\x4B\x5C\x00\x64\xA1\x00\x00\x00\x00"},
+    {kDrawButton, "\x55\x8B\xEC\x6A\xFF\x68\xD4\xE5\x5C\x00\x64\xA1\x00\x00\x00\x00"},
+};
+constexpr int kDuelId = 2;
+constexpr int kDuelW = 199, kDuelH = 115;           // one look; the picture has two, one above the other
+constexpr int kPanelW = 264, kPanelH = 600;
+constexpr GRect kWord = {60, 32, 92, 54};           // the old word and its glow
+constexpr int kSlices = 23;                         // of the cover, for a smooth change from left to right
+// Peggle writes its menu with this mix of capitals and small letters. The places
+// bring the letters closer together than the font does, or the word would not fit.
+constexpr char kNewWord[] = "MULTIPLAYeR";
+constexpr int kLetterX[] = {21, 41, 58, 66, 82, 89, 104, 116, 128, 144, 158};
+constexpr int kLetterY = 80, kLetterTop = 49, kLetterH = 19; // baseline, and where the ink is
+constexpr int kBands = 6;                           // of color, from top to bottom
+struct WordColors { uint32_t top, bottom, outline, glow; };
+constexpr WordColors kWordColors[2] = {{0xEEEC46, 0x62DA18, 0x08543A, 0x60BE28}, {0xFFFFEC, 0xC4FA3C, 0x0AA014, 0xECFF78}};
+
+bool g_duelRenamed = false; // drawn at least once, so the button says what a click does
+bool g_menuClick = false;
+
+// Peggle's main menu, if it is the screen the player is using.
+void* MainMenu() {
+    void* app = App();
+    void* menu = app ? At<void*>(app, 0x7CC) : nullptr;
+    if (!menu || At<uint32_t>(menu, 0) != kMainMenuVtable || At<int>(app, 0x32C) > 0) return nullptr; // 32C: open dialogs
+    for (uint32_t screen = 0x7B8; screen <= 0x7D8; screen += 4)     // boards, level select, story...
+        if (screen != 0x7CC && At<void*>(app, screen)) return nullptr;
+    return menu;
+}
+
+uint32_t Mix(uint32_t a, uint32_t b, int part, int whole) {
+    uint32_t c = 0;
+    for (int s = 0; s < 24; s += 8)
+        c |= static_cast<uint32_t>(((a >> s & 255) * (whole - part) + (b >> s & 255) * part) / whole) << s;
+    return c;
+}
+
+struct Glass { void* picture; int x, y; };  // where the button's top left corner is in it
+
+// `lit`: the picture was just added on top of itself at a quarter of its strength.
+void CoverDuel(void* g, const Glass& glass, int alpha, bool lit) {
+    void* const picture = glass.picture;
+    const int x = glass.x + kWord.x, y = glass.y + kWord.y;
+    const GRect left = {x - 2, y, 2, kWord.h}, right = {x + kWord.w, y, 2, kWord.h};
+    const auto draw = [&](const GRect& from, const GRect& to, uint32_t color) {
+        SetColor(g, color);
+        Call(kDrawImageScaled, g, picture, &to, &from);
+    };
+    Call(kSetColorize, g, 1);
+    Call(kSetDrawMode, g, 0);
+    const int w = kWord.w / kSlices;
+    for (int pass = 0; pass <= (lit ? 1 : 0); ++pass) {
+        if (pass) Call(kSetDrawMode, g, 1); // adds
+        for (int i = 0; i < kSlices; ++i) {
+            const GRect to = {kWord.x + i * w, kWord.y, w, kWord.h};
+            const int part = 2 * i + 1, whole = 2 * kSlices;
+            if (pass) {
+                draw(left, to, 0xFF000000 | Mix(0x404040, 0, part, whole));
+                draw(right, to, 0xFF000000 | Mix(0, 0x404040, part, whole));
+            } else {
+                // The left one first, as strong as it takes for both together to come to `alpha`.
+                const int r = alpha * part / whole;
+                draw(left, to, 0xFFFFFF | static_cast<uint32_t>(255 * (alpha - r) / (255 - r)) << 24);
+                draw(right, to, 0xFFFFFF | static_cast<uint32_t>(r) << 24);
+            }
+        }
+    }
+    Call(kSetDrawMode, g, 0);
+    Call(kSetColorize, g, 0);
+}
+
+// `light`: 0 the normal look, 255 the one under the mouse, or on the way between them.
+void WriteWord(void* g, void* font, int light, bool lit) {
+    static const std::vector<std::unique_ptr<GameText>> letters = [] {
+        std::vector<std::unique_ptr<GameText>> all;
+        for (const char* c = kNewWord; *c; ++c) all.push_back(std::make_unique<GameText>(std::string(1, *c)));
+        return all;
+    }();
+    Call(kSetFont, g, font);
+    const auto write = [&](int dx, int dy, uint32_t rgb, int strength) {
+        if (lit) // a quarter brighter, like the rest of the button
+            for (int s = 0; s < 24; s += 8)
+                rgb = (rgb & ~(255u << s)) | std::min(255u, (rgb >> s & 255) * 5 / 4) << s;
+        SetColor(g, rgb | static_cast<uint32_t>(strength) << 24);
+        for (size_t i = 0; i < letters.size(); ++i)
+            Call(kDrawString, g, &letters[i]->string, kLetterX[i] + dx, kLetterY + dy);
+    };
+    const auto between = [&](uint32_t WordColors::*color) { return Mix(kWordColors[0].*color, kWordColors[1].*color, light, 255); };
+    const uint32_t above = between(&WordColors::top), below = between(&WordColors::bottom),
+                   outline = between(&WordColors::outline), halo = between(&WordColors::glow);
+    constexpr int glow[][2] = {{-4, 0}, {4, 0}, {0, -4}, {0, 4}, {-3, -3}, {3, -3}, {-3, 3}, {3, 3}};
+    constexpr int edge[][2] = {{-2, -1}, {2, -1}, {-2, 1}, {2, 1}, {-1, -2}, {1, -2}, {-1, 2}, {1, 2}};
+    for (const auto& d : glow) write(d[0], d[1], halo, 40 + 20 * light / 255);
+    for (const auto& d : edge) write(d[0], d[1], outline, 255);
+    const GRect clip = At<GRect>(g, 0x20);
+    for (int i = 0; i < kBands; ++i) {
+        const int top = kLetterTop + kLetterH * i / kBands, bottom = kLetterTop + kLetterH * (i + 1) / kBands;
+        Call(kClipRect, g, 0, top, kDuelW, bottom - top);
+        write(0, 0, Mix(above, below, i, kBands - 1), 255);
+        At<GRect>(g, 0x20) = clip;
+    }
+}
+
+// Every button of the game is drawn here, some of them twice for one look.
+void(__fastcall* oDrawButton)(void*, void*, void*);
+void __fastcall hDrawButton(void* button, void*, void* g) {
+    void* picture = *reinterpret_cast<void**>(kDuelPicture);
+    void* font = *reinterpret_cast<void**>(kDuelFont);
+    void* panel = *reinterpret_cast<void**>(kMenuPanel);
+    bool ours = picture && font && panel && At<void*>(button, 0x120) == picture && At<int>(picture, 0x24) == kDuelW &&
+                At<int>(picture, 0x28) == 2 * kDuelH && At<int>(button, 0x38) == kDuelW && At<int>(button, 0x3C) == kDuelH &&
+                At<int>(panel, 0x24) == kPanelW && At<int>(panel, 0x28) == kPanelH &&
+                At<int>(button, 0xD8) == kDuelW && At<int>(button, 0xDC) == kDuelH && // lit
+                At<int>(button, 0xC8) * At<int>(button, 0xCC) == 0 &&   // not lit: it draws nothing itself
+                !At<uint8_t>(button, 0x101) && !At<uint8_t>(button, 0x56);
+    Glass wall = {panel, 0, 0};
+    if (ours) {
+        void* menu = At<void*>(button, 0x14);       // the panel is at its top right
+        ours = menu && At<uint32_t>(menu, 0) == kMainMenuVtable && At<void*>(menu, 0x9C) == button;
+        if (ours) wall = {panel, At<int>(button, 0x30) - (At<int>(menu, 0x38) - kPanelW), At<int>(button, 0x34)};
+        ours = ours && wall.x >= 0 && wall.x + kDuelW <= kPanelW && wall.y >= 0 && wall.y + kDuelH <= kPanelH;
+    }
+    if (!ours) { oDrawButton(button, nullptr, g); return; }
+
+    uint8_t state[0x2C];    // clip, color, font, draw mode, colorize
+    memcpy(state, static_cast<uint8_t*>(g) + 0x20, sizeof state);
+    const bool lit = At<int>(g, 0x44) == 1; // second time for a pressed button: adds light
+    oDrawButton(button, nullptr, g);
+
+    // The same choice as the original (101 hidden and 56 disabled never get here): 58 pressed, 59 under the mouse, 108 how far it has lit up.
+    const bool down = At<uint8_t>(button, 0x58) && At<uint8_t>(button, 0x59);
+    const double glow = At<double>(button, 0x108);
+    const int bright = At<int>(button, down ? 0xE4 : 0xD4) >= kDuelH ? 1 : 0;   // which half of its picture
+    const Glass own = {picture, 0, bright * kDuelH};
+    if (!down && glow > 0 && glow < 1) {    // on its way
+        const int light = static_cast<int>(glow * 255);
+        CoverDuel(g, wall, 255, lit);
+        CoverDuel(g, own, light, lit);
+        WriteWord(g, font, light * bright, lit);
+    } else if (down || glow > 0 || At<uint8_t>(button, 0x59)) {
+        CoverDuel(g, own, 255, lit);
+        WriteWord(g, font, 255 * bright, lit);
+    } else {
+        CoverDuel(g, wall, 255, lit);
+        WriteWord(g, font, 0, lit);
+    }
+    memcpy(static_cast<uint8_t*>(g) + 0x20, state, sizeof state);
+    g_duelRenamed = true;
+}
+
+void(__fastcall* oMenuDepress)(void*, void*, int);
+void __fastcall hMenuDepress(void* listener, void*, int id) {
+    if (id == kDuelId && g_duelRenamed) {
+        void* menu = MainMenu();
+        if (menu && listener == static_cast<uint8_t*>(menu) + 0x88) { g_menuClick = true; return; }
+    }
+    oMenuDepress(listener, nullptr, id);
+}
+
+Hook g_menuHooks[] = {
+    {kDrawButton, reinterpret_cast<void*>(&hDrawButton), reinterpret_cast<void**>(&oDrawButton), {}, false},
+    {kMenuDepress, reinterpret_cast<void*>(&hMenuDepress), reinterpret_cast<void**>(&oMenuDepress), {}, false},
+};
+} // namespace
+
+bool InstallMenuButton(std::string& error) {
+    for (const Signature& s : kMenuSignatures) {
+        if (Matches(s, reinterpret_cast<const uint8_t*>(s.address))) continue;
+        char text[80];
+        wsprintfA(text, "The main menu's code is different (at %X).", s.address);
+        error = text;
+        return false;
+    }
+    for (Hook& h : g_menuHooks) {
+        void* target = reinterpret_cast<void*>(h.target);
+        MH_STATUS status = MH_CreateHook(target, h.detour, h.original);
+        if (status == MH_OK || status == MH_ERROR_ALREADY_CREATED) status = MH_EnableHook(target);
+        if (status != MH_OK && status != MH_ERROR_ENABLED) {
+            error = std::string("The main menu could not be hooked: ") + MH_StatusToString(status);
+            UninstallMenuButton();
+            return false;
+        }
+        memcpy(h.patched, target, 5);
+        h.enabled = true;
+    }
+    return true;
+}
+
+void UninstallMenuButton() {
+    g_duelRenamed = g_menuClick = false;
+    for (Hook& h : g_menuHooks) DisableHook(h);
+}
+
+bool TakeMenuClick() { return std::exchange(g_menuClick, false); }
+
+bool CanOpenDuel() {
+    void* menu = g_duelRenamed ? MainMenu() : nullptr;
+    // In place (screens slide in, and every move restarts the countdown at C4), and
+    // not showing a certificate.
+    return menu && !At<int>(menu, 0x30) && !At<int>(menu, 0x34) && At<int>(menu, 0xC4) <= 0 &&
+           At<int>(menu, 0xE8) >= At<int>(menu, 0xEC);
+}
+
+void OpenDuel() {
+    if (CanOpenDuel()) oMenuDepress(static_cast<uint8_t*>(MainMenu()) + 0x88, nullptr, kDuelId);
 }
 
 } // namespace game

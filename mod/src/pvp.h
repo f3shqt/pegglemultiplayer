@@ -12,7 +12,7 @@
 
 namespace pvp {
 
-constexpr uint16_t kProtocolVersion = 1;
+constexpr uint16_t kProtocolVersion = 3;
 constexpr uint16_t kDefaultPort = 27500;
 
 // Player 1 is the host, player 2 the joiner. Neither color matches a peg color.
@@ -41,10 +41,50 @@ struct LevelRef {
     uint32_t seed = 0;          // same seed -> same orange/green pegs on both PCs
 };
 
+enum class Mode : uint8_t { Versus = 0, Coop = 1 };
+
+// Chosen by the host and sent with Start.
+struct Rules {
+    Mode mode = Mode::Versus;
+    bool attacks = true;        // 1v1 only
+    uint8_t bestOf = 1;         // only 1 for now
+    uint8_t balls = 10;         // co-op: balls in the shared pool. 1v1: always Peggle's own 10
+};
+constexpr uint8_t kCoopBalls = 12;
+constexpr uint8_t kMaxBalls = 25; // what Peggle's ball tube can hold
+
+// Co-op: one player's running totals for this level. They only ever go up, so a late
+// or repeated message changes nothing and both PCs work out the same ball pool.
+struct Tally {
+    uint32_t shots = 0;         // shots started
+    uint32_t done = 0;          // shots finished; a ball is in play while this is below shots
+    uint32_t free = 0;          // free balls earned
+    uint32_t seen = 0;          // the partner's shots this player knew of when sending
+};
+
+// Co-op: where a player's balls are, only so that the partner can see them. Board
+// coordinates, like Peg. The rules never use this, and any of it may get lost.
+constexpr float kBoardWidth = 650, kBoardHeight = 560;
+constexpr int kBoardLeft = 75, kBoardTop = 40;  // where the board starts on the 800x600 screen
+constexpr size_t kMaxFlying = 12;       // balls shown at once
+constexpr size_t kMaxFlightSteps = 4;   // moments in one message
+struct BallAt {
+    uint16_t id = 0;            // the same ball keeps its id while it is in play
+    float x = 0, y = 0;
+};
+struct FlightStep {
+    uint32_t ms = 0;            // since the shot started
+    std::vector<BallAt> balls;  // empty: none in play any more
+};
+struct Flight {
+    uint32_t shot = 0;          // the sender's Tally::shots
+    std::vector<FlightStep> steps;  // oldest first
+};
+
 // ---------------------------------------------------------------- messages
 enum class MsgType : uint8_t {
     Hello = 1,      // version, name
-    Start = 2,      // host -> client: level
+    Start = 2,      // host -> client: level, rules
     Ready = 3,      // level is loaded
     Board = 4,      // full BoardState, sent after load and after each shot
     Attack = 5,     // count = blue pegs to turn orange, seq = unique per sender
@@ -55,6 +95,8 @@ enum class MsgType : uint8_t {
     Ping = 10,      // net.cpp handles Ping/Pong itself
     Pong = 11,
     Forfeit = 12,   // sender restarted or left the level mid-match
+    Tally = 13,     // co-op: sent when a shot starts or ends and when a free ball is earned
+    Flight = 14,    // co-op: moving balls, about 20 times a second. net.cpp drops it on a slow link
 };
 
 struct Message {
@@ -62,6 +104,9 @@ struct Message {
     uint16_t version = kProtocolVersion;
     std::string name;           // Hello, at most 24 bytes
     LevelRef level;             // Start
+    Rules rules;                // Start
+    Tally tally;                // Tally
+    Flight flight;              // Flight
     BoardState board;           // Board
     uint16_t count = 0;         // Attack
     uint32_t seq = 0;           // Attack
@@ -86,10 +131,18 @@ public:
     virtual void Send(const Message& m) = 0;
     virtual bool Poll(Message& out) = 0;                            // non-blocking
     virtual NetState State() const = 0;
-    virtual std::string Error() const = 0;
+    virtual std::string Error() const = 0;                          // while waiting: a note to show, or empty
     virtual void Close() = 0;
+    // Both apply to the next Host or Join. With a code, only someone who has the same code
+    // gets the seat; empty means no code. Returns false if it can't be a code, and Host and
+    // Join then fail until it is fixed. It protects the seat, not the messages that follow.
+    virtual bool SetJoinCode(const std::string& code) { return code.empty(); }
+    // Host on 127.0.0.1 only, for a tunnel program on this PC. No port is opened to the network.
+    virtual void SetLocalOnly(bool on) { (void)on; }
 };
 std::unique_ptr<INet> CreateNet();
+std::string GenerateJoinCode();                         // like "K7PM4"; empty on failure: don't host
+std::string FormatJoinCode(const std::string& typed);   // same form, or empty if it isn't a code
 
 // ---------------------------------------------------------------- match.cpp
 // Pure rules: no Windows, network or game calls, so it can be unit tested.
@@ -106,8 +159,10 @@ struct ShotResult {
 struct MatchActions {
     std::vector<Message> send;
     int convertBlue = 0;        // blue pegs to turn orange on our board now
+    std::vector<uint16_t> clearPegs; // co-op: pegs the partner cleared, to remove from our board
     bool loadLevel = false;     // load `level`
     LevelRef level;
+    Rules rules;
     std::vector<std::string> notices; // short on-screen messages
 };
 
@@ -118,6 +173,17 @@ struct MatchView {
     BoardState mine, theirs;
     int incoming = 0;           // queued attack pegs not applied yet
     int sentTotal = 0;
+
+    // The rules of the current or last level.
+    Rules rules;
+    // Co-op only. mine and theirs then both show the shared balls and the orange pegs left
+    // for the team; their scores add up to the team score.
+    int pool = 0;               // balls left for the team
+    int myShots = 0, theirShots = 0;
+    int theirLastShot = 0;      // pegs the partner's latest shot cleared for the team
+    bool theyShooting = false;  // the partner's ball is in play
+    bool partnerLeft = false;   // finishing alone
+    bool linkLost = false;      // finishing alone, and the connection is gone
 };
 
 class Match {
@@ -126,8 +192,10 @@ public:
     void OnConnected();
     void OnDisconnected();
     void OnMessage(const Message& m);
-    void HostStart(const LevelRef& level);       // host picked a level
+    void HostStart(const LevelRef& level, const Rules& rules = Rules()); // host picked a level
     void OnLevelLoaded(const BoardState& b);
+    void OnShotStarted();                        // co-op: takes a ball from the pool. Report it at once
+    void OnFreeBalls(int count);                 // co-op: earned by this player, goes into the pool
     void OnShotFinished(const ShotResult& r);    // all balls gone, board settled
     // Called the moment the last orange peg is hit, so usually BEFORE OnShotFinished for
     // that shot (Extreme Fever can run for 10+ seconds). Report the current board through
@@ -146,6 +214,16 @@ public:
     static int AttackFor(int pegsHit, int orangeHit);
 
 private:
+    void StartRound(const LevelRef& level, const Rules& rules);
+    bool Coop() const { return view_.rules.mode == Mode::Coop; }
+    void CoopBegin();
+    void CoopMine(const BoardState& b);
+    void CoopBoard(const BoardState& b);
+    void CoopTally(const Tally& t);
+    void CoopPartnerGone(bool linkLost);
+    void CoopSend(bool board);
+    void CoopUpdate();
+
     MatchView view_;
     MatchActions actions_;
     uint32_t nextSeq_ = 1;
@@ -153,6 +231,8 @@ private:
     bool meReady_ = false, theyReady_ = false;
     bool meOut_ = false, theyOut_ = false;
     bool meRematch_ = false, theyRematch_ = false;
+    Tally my_, their_;                           // co-op
+    std::vector<bool> askedClear_;               // co-op: pegs already put in clearPegs
 };
 
 // ---------------------------------------------------------------- game.cpp
@@ -182,9 +262,40 @@ bool CurrentLevel(LevelRef& out);
 void SetMatchMode(bool on);
 void SetInputLocked(bool locked);                     // blocks shooting only, not menus
 void LeaveLevel();                                    // back to the main menu from a held end screen
-// Drawing helpers, valid only inside onDraw.
+
+// coop.cpp. Co-op on a match level: the ball counter shows the shared pool, and running out
+// never ends the level, because the partner may still earn a ball. Call InstallCoop once,
+// after Install; if it fails, co-op is not available and nothing else changes.
+bool InstallCoop(std::string& error);
+void SetCoop(bool on);                                // before StartLevel; off again after leaving
+int ClearPegs(const std::vector<uint16_t>& ids);      // only while CanModifyBoard(); returns how many
+bool SetSharedBalls(int balls);                       // false: not possible right now, try next frame
+int TakeFreeBalls();                                  // earned on our board since the last call
+bool ReadBalls(std::vector<BallAt>& out);             // co-op: our balls in play. Changes nothing in the game
+bool BoardShowing();                                  // co-op level on screen, not paused by a dialog
+// Peggle's own Duel button on the main menu reads "Multiplayer" and opens our menu instead.
+// Call once, after Install; if it fails, that button stays Peggle's and F8 opens our menu.
+bool InstallMenuButton(std::string& error);
+bool TakeMenuClick();                                 // clicked since the last call
+bool CanOpenDuel();                                   // the main menu is up, with nothing on it
+void OpenDuel();                                      // what the button did before. Call from onFrame
+// Drawing helpers, valid only inside onDraw. (x, y) is the top left corner.
 void FillRect(void* g, int x, int y, int w, int h, uint32_t argb);
-void DrawText(void* g, int x, int y, const std::string& s, uint32_t argb);
+// The button and toggle entries share one font and differ in its outline colors.
+enum class TextSize : uint8_t { Small, Medium, Plain, Large, Huge, Title,
+                                Button, ButtonOver, ButtonDown, Toggle, ToggleOver, ToggleOn };
+void DrawText(void* g, int x, int y, const std::string& s, uint32_t argb, TextSize size = TextSize::Medium);
+int TextWidth(const std::string& s, TextSize size = TextSize::Medium);
+// Peggle's own pictures, taken from the running game. Rows: Button and Toggle have
+// normal, over, down (or selected); Peg has a row per PegType, then the same four lit.
+enum class Art : uint8_t { Dialog, Frame, Plate, Button, Toggle, Peg, Ball };
+// Frames, plates and buttons are extended to w x h, pegs and balls are scaled. Returns
+// false and draws nothing if the picture is not loaded, is not the one we know, or does
+// not fit in w x h: the caller then draws something plain.
+bool DrawArt(void* g, Art art, int row, int x, int y, int w, int h, uint32_t tint = 0xFFFFFFFF);
+void PlayClick();                                     // the sound of the game's own buttons
+bool MouseToScreen(int clientX, int clientY, int& x, int& y); // window to 800x600
+bool FeverShowing();                                  // Extreme Fever is still playing on our board
 } // namespace game
 
 // ---------------------------------------------------------------- ui.cpp
@@ -193,12 +304,18 @@ struct Commands {               // set by input, consumed by main.cpp
     bool host = false, join = false, start = false, rematch = false, leave = false;
     std::string address, name;
     uint16_t port = kDefaultPort;
+    bool haveRules = false;     // with start: the menu has a mode row, use `rules`
+    Rules rules;
+    std::string code;           // join code; empty = no code
+    bool localOnly = false;     // host for a tunnel program on this PC only
+    bool newCode = false;       // "New code" chosen: main.cpp generates one and calls SetCode
 };
 void Init(void* hwnd);          // subclasses the window for F8 menu + text entry
 void Shutdown();
 void Notice(const std::string& text);
 void Draw(void* graphics, const MatchView& v, NetState net, const std::string& netError);
 Commands TakeCommands();
+void SetCode(const std::string& code);          // shows a generated join code in the menu
 } // namespace ui
 
 } // namespace pvp

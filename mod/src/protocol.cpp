@@ -22,6 +22,10 @@ constexpr size_t kMaxFrame = 32 * 1024;   // type + body
 constexpr float kMaxCoord = 100000.0f;
 constexpr int kMaxCount = 65535;          // orange / balls
 constexpr int kMaxStage = 9999;           // stage / level
+constexpr uint32_t kMaxTally = 100000;    // shots / free balls in one level
+constexpr uint32_t kMaxFlightMs = 60 * 60 * 1000;
+constexpr float kFlightMargin = 50;       // how far outside the board a ball may be
+constexpr float kFlightUnits = 16;        // steps per board unit
 
 static_assert(1 + kBoardHeader + kMaxPegs * kPegBytes <= kMaxFrame, "a full board must fit in one frame");
 
@@ -129,6 +133,70 @@ bool ReadBoard(Reader& r, BoardState& b) {
     return true;
 }
 
+bool ReadRules(Reader& r, Rules& rules) {
+    uint8_t mode, attacks;
+    if (!r.U8(mode) || !r.U8(attacks) || !r.U8(rules.bestOf) || !r.U8(rules.balls)) return false;
+    if (mode > uint8_t(Mode::Coop) || attacks > 1) return false;
+    if (rules.bestOf != 1) return false;                    // longer matches do not exist yet
+    if (rules.balls < 1 || rules.balls > kMaxBalls) return false;
+    rules.mode = Mode(mode);
+    rules.attacks = attacks != 0;
+    return true;
+}
+
+bool ReadTally(Reader& r, Tally& t) {
+    return r.U32(t.shots) && r.U32(t.done) && r.U32(t.free) && r.U32(t.seen) &&
+           t.shots <= kMaxTally && t.done <= t.shots && t.free <= kMaxTally && t.seen <= kMaxTally;
+}
+
+bool InFlightArea(float x, float y) {     // also false for NaN
+    return x >= -kFlightMargin && x <= kBoardWidth + kFlightMargin &&
+           y >= -kFlightMargin && y <= kBoardHeight + kFlightMargin;
+}
+
+// Leaves out what the other side would refuse.
+void WriteFlight(Writer& w, const Flight& f) {
+    std::vector<const FlightStep*> steps;
+    for (const FlightStep& s : f.steps)
+        if (s.ms <= kMaxFlightMs && (steps.empty() || s.ms > steps.back()->ms)) steps.push_back(&s);
+    if (steps.size() > kMaxFlightSteps) steps.erase(steps.begin(), steps.end() - kMaxFlightSteps);
+    w.U32(std::min(f.shot, kMaxTally));
+    w.U8(uint8_t(steps.size()));
+    for (const FlightStep* s : steps) {
+        std::vector<BallAt> balls;
+        for (const BallAt& b : s->balls)
+            if (balls.size() < kMaxFlying && InFlightArea(b.x, b.y)) balls.push_back(b);
+        w.U32(s->ms);
+        w.U8(uint8_t(balls.size()));
+        for (const BallAt& b : balls) {
+            w.U16(b.id);
+            w.U16(uint16_t(int16_t(std::lround(b.x * kFlightUnits))));
+            w.U16(uint16_t(int16_t(std::lround(b.y * kFlightUnits))));
+        }
+    }
+}
+
+bool ReadFlight(Reader& r, Flight& f) {
+    uint8_t steps;
+    if (!r.U32(f.shot) || f.shot > kMaxTally || !r.U8(steps) || steps > kMaxFlightSteps) return false;
+    f.steps.resize(steps);
+    for (size_t i = 0; i < f.steps.size(); ++i) {
+        FlightStep& s = f.steps[i];
+        uint8_t balls;
+        if (!r.U32(s.ms) || s.ms > kMaxFlightMs || (i && s.ms <= f.steps[i - 1].ms)) return false;
+        if (!r.U8(balls) || balls > kMaxFlying) return false;
+        s.balls.resize(balls);
+        for (BallAt& b : s.balls) {
+            uint16_t x, y;
+            if (!r.U16(b.id) || !r.U16(x) || !r.U16(y)) return false;
+            b.x = float(int16_t(x)) / kFlightUnits;
+            b.y = float(int16_t(y)) / kFlightUnits;
+            if (!InFlightArea(b.x, b.y)) return false;
+        }
+    }
+    return true;
+}
+
 bool ReadBody(Reader& r, Message& m) {
     switch (m.type) {
     case MsgType::Hello: {
@@ -142,11 +210,16 @@ bool ReadBody(Reader& r, Message& m) {
         return true;
     }
     case MsgType::Start:
-        return r.Int(m.level.stage, kMaxStage) && r.Int(m.level.level, kMaxStage) && r.U32(m.level.seed);
+        return r.Int(m.level.stage, kMaxStage) && r.Int(m.level.level, kMaxStage) && r.U32(m.level.seed) &&
+               ReadRules(r, m.rules);
     case MsgType::Board:
         return ReadBoard(r, m.board);
     case MsgType::Attack:
         return r.U16(m.count) && r.U32(m.seq);
+    case MsgType::Tally:
+        return ReadTally(r, m.tally);
+    case MsgType::Flight:
+        return ReadFlight(r, m.flight);
     case MsgType::Ready:
     case MsgType::Finished:
     case MsgType::OutOfBalls:
@@ -179,6 +252,10 @@ std::vector<uint8_t> Encode(const Message& m) {
         w.U32(Clamp(m.level.stage, kMaxStage));
         w.U32(Clamp(m.level.level, kMaxStage));
         w.U32(m.level.seed);
+        w.U8(m.rules.mode == Mode::Coop ? 1 : 0);
+        w.U8(m.rules.attacks ? 1 : 0);
+        w.U8(1);                            // best of
+        w.U8(std::clamp<uint8_t>(m.rules.balls, 1, kMaxBalls));
         break;
     case MsgType::Board:
         WriteBoard(w, m.board);
@@ -186,6 +263,17 @@ std::vector<uint8_t> Encode(const Message& m) {
     case MsgType::Attack:
         w.U16(m.count);
         w.U32(m.seq);
+        break;
+    case MsgType::Tally: {
+        const uint32_t shots = std::min(m.tally.shots, kMaxTally);
+        w.U32(shots);
+        w.U32(std::min(m.tally.done, shots));
+        w.U32(std::min(m.tally.free, kMaxTally));
+        w.U32(std::min(m.tally.seen, kMaxTally));
+        break;
+    }
+    case MsgType::Flight:
+        WriteFlight(w, m.flight);
         break;
     default:
         break;
@@ -200,7 +288,7 @@ DecodeResult Decode(std::vector<uint8_t>& buf, Message& out) {
     const uint32_t len = uint32_t(buf[0]) | uint32_t(buf[1]) << 8 | uint32_t(buf[2]) << 16 | uint32_t(buf[3]) << 24;
     if (len < 1 || len > kMaxFrame) return DecodeResult::Bad;
     if (buf.size() < 5) return DecodeResult::NeedMore;
-    if (buf[4] < uint8_t(MsgType::Hello) || buf[4] > uint8_t(MsgType::Forfeit)) return DecodeResult::Bad;
+    if (buf[4] < uint8_t(MsgType::Hello) || buf[4] > uint8_t(MsgType::Flight)) return DecodeResult::Bad;
     if (buf.size() - 4 < len) return DecodeResult::NeedMore;
 
     Message m;

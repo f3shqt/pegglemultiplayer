@@ -40,7 +40,7 @@ x, y, w, h. The game's own full screen uses the same fields.
 
 ## Drawing in the side bars
 
-The 1v1 mod's normal drawing cannot reach the bars, because it ends at the 800x600 picture.
+The multiplayer mod's normal drawing cannot reach the bars, because it ends at the 800x600 picture.
 `peggle_display.h` has two functions for that: `PeggleDisplay_GetLayout` tells how wide the bars are, and
 `PeggleDisplay_SetPanel` shows a bitmap in one of them.
 

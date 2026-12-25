@@ -1,0 +1,9 @@
+LARGER VIEW (NOT YET TRIED IN THE REAL GAME)
+
+PeggleDisplay.dll fills the screen with a larger Peggle picture, without
+Peggle's own full screen. PeggleLauncher loads it when it is in this folder.
+
+Press F11 to switch between the larger view and the normal window.
+
+To stop using it, close Peggle and delete PeggleDisplay.dll. Its settings are
+in PeggleDisplay.ini and its messages in PeggleDisplay.log, both in this folder.
