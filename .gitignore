@@ -1,0 +1,22 @@
+# Build output
+build/
+dist/
+.vs/
+*.obj
+*.pdb
+*.exe
+*.dll
+*.lib
+*.exp
+*.ilk
+
+# Logs and settings from a player's PC
+*.log
+*.ini
+userdata/
+
+# Never commit game files, memory dumps or disassembly
+*.pak
+*.bin
+*.asm
+*.dmp
