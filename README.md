@@ -88,10 +88,11 @@ VirusTotal results for v0.3.1 on 25 December 2026:
 | File | Flagged by |
 |---|---|
 | [PegglePvP.zip](https://www.virustotal.com/gui/file/194359c22c4056f1d864e2441959d9c61842bcce24d37d24830954b990189fe8) | 10 of 67 |
+| [PeggleLauncher.exe](https://www.virustotal.com/gui/file/bb476138d843ff429ca44306afcd464e9f4692fd23827d11eed9ad23c3ba984f) (in the zip) | 14 of 70, including Microsoft |
 | [PegglePvP.dll](https://www.virustotal.com/gui/file/241ea24337863b7873d387a6b995f85da0db9b08c4c50bef94af3682c165e65d) (the mod, in the zip) | 0 of 69 |
 | [PeggleBorderless.zip](https://www.virustotal.com/gui/file/925ab2762403a91d44552d301d6971252a7a1cfc6d327f9e0bfe73a99ae95d11) | 0 of 66 |
 
-That leaves the launcher, which puts the mod into the running game. We think these are false alarms.
+The launcher puts the mod into the running game, which malware also does. We think these are false alarms.
 GitHub builds the zip from the source here, and you can [check that yours is that file](mod/README.md#check-a-download).
 
 ## What comes next
