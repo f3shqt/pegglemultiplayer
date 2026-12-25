@@ -1,5 +1,6 @@
-// Loads PegglePvP.dll into a copy of Peggle Deluxe 1.01 that the player has
-// already started. It never opens or changes any game file.
+// Loads the mods that sit next to it (PegglePvP.dll, PeggleDisplay.dll or both)
+// into a copy of Peggle Deluxe 1.01 that the player has already started. It
+// never opens or changes any game file.
 #include <windows.h>
 #include <tlhelp32.h>
 #include <cstdio>
@@ -13,7 +14,21 @@ static_assert(sizeof(void*) == 4, "The launcher must be 32-bit, like the game.")
 namespace {
 
 constexpr wchar_t kGameExe[] = L"popcapgame1.exe";
-constexpr wchar_t kDllName[] = L"PegglePvP.dll";
+
+// Loaded in this order. The display mod goes first, because it can recreate or
+// resize the window that the 1v1 mod then attaches to.
+// Each DLL signals the event Local\\<tag>-<pid>-ready or -failed when it has started.
+struct Mod {
+    const wchar_t* dll;
+    const wchar_t* tag;
+    const char* name;
+    const char* hint;
+    const char* log;
+};
+const Mod kMods[] = {
+    {L"PeggleDisplay.dll", L"PeggleDisplay", "Borderless display mod", "Press F11 to switch it off or on.", "PeggleDisplay.log"},
+    {L"PegglePvP.dll", L"PegglePvP", "1v1 mod", "Press F8 in Peggle to open its menu.", "PegglePvP.log"},
+};
 constexpr wchar_t kTitle[] = L"Peggle Deluxe 1.01";
 
 struct Signature { DWORD address; BYTE bytes[12]; };
@@ -63,7 +78,7 @@ BOOL CALLBACK CheckWindow(HWND w, LPARAM p) {
 }
 
 // Returns 1 loaded, 0 not loaded, -1 could not tell.
-int IsLoaded(DWORD pid) {
+int IsLoaded(DWORD pid, const wchar_t* dll) {
     for (int attempt = 0; attempt < 20; ++attempt) {
         HANDLE raw = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
         if (raw == INVALID_HANDLE_VALUE) {
@@ -75,7 +90,7 @@ int IsLoaded(DWORD pid) {
         m.dwSize = sizeof(m);
         if (!Module32FirstW(snap.h, &m)) return -1;
         do {
-            if (_wcsicmp(m.szModule, kDllName) == 0) return 1;
+            if (_wcsicmp(m.szModule, dll) == 0) return 1;
         } while (Module32NextW(snap.h, &m));
         return 0;
     }
@@ -108,11 +123,11 @@ bool IsX86Dll(const std::wstring& path) {
     return ok;
 }
 
-std::wstring DllPath() {
+std::wstring OwnFolder() {
     std::vector<wchar_t> buf(32768);
     const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
     std::wstring p(buf.data(), n);
-    return p.substr(0, p.find_last_of(L"\\/") + 1) + kDllName;
+    return p.substr(0, p.find_last_of(L"\\/") + 1);
 }
 
 int Fail(const char* text) {
@@ -120,10 +135,21 @@ int Fail(const char* text) {
     return 1;
 }
 
+int LoadMod(HANDLE game, DWORD pid, const Mod& mod, const std::wstring& dll);
+
 int Run(DWORD pid, bool checkOnly) {
-    const std::wstring dll = DllPath();
-    if (!checkOnly && !IsX86Dll(dll))
-        return Fail("PegglePvP.dll is missing or damaged. Keep it in the same folder as this launcher.");
+    const std::wstring folder = OwnFolder();
+    std::vector<const Mod*> mods;
+    for (const Mod& m : kMods) {
+        if (GetFileAttributesW((folder + m.dll).c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (!checkOnly && !IsX86Dll(folder + m.dll)) {
+            printf("\n%ls is damaged. Copy it here again. Nothing was loaded.\n", m.dll);
+            return 1;
+        }
+        mods.push_back(&m);
+    }
+    if (!checkOnly && mods.empty())
+        return Fail("No mod found. Keep PegglePvP.dll, PeggleDisplay.dll or both in the same folder as this launcher.");
 
     if (!pid) {
         auto games = FindGames();
@@ -161,9 +187,15 @@ int Run(DWORD pid, bool checkOnly) {
             ? "This is not Peggle Deluxe 1.01, the only version the mod supports. Nothing was changed."
             : "Peggle's window did not appear. Nothing was changed.");
 
-    const int loaded = IsLoaded(pid);
-    if (loaded == 1) return Fail("The mod is already loaded in this game. Press F8 in Peggle to open its menu.\nIf F8 does nothing, restart Peggle and run this launcher again.");
-    if (loaded < 0) return Fail("Could not check whether the mod is already loaded. Nothing was changed.");
+    for (const Mod& m : kMods) {
+        const int loaded = IsLoaded(pid, m.dll);
+        if (loaded < 0) return Fail("Could not check whether a mod is already loaded. Nothing was changed.");
+        if (loaded == 1) {
+            printf("\nThe %s is already loaded in this game. %s\n"
+                   "To load the mods again or add another one, restart Peggle first.\n", m.name, m.hint);
+            return 1;
+        }
+    }
 
     if (!SignaturesMatch(game.h))
         return Fail("The game's code is different from what the mod expects. It may be another version, or another\n"
@@ -173,47 +205,65 @@ int Run(DWORD pid, bool checkOnly) {
         return 0;
     }
 
+    // The version was checked before anything was loaded: the first mod changes the
+    // code that the signatures look at.
+    int result = 0;
+    for (const Mod* m : mods) {
+        printf("Loading the %s...\n", m->name);
+        if (LoadMod(game.h, pid, *m, folder + m->dll) != 0) result = 1;
+        if (WaitForSingleObject(game.h, 0) == WAIT_OBJECT_0) return 1;
+    }
+    return result;
+}
+
+int LoadMod(HANDLE game, DWORD pid, const Mod& mod, const std::wstring& dll) {
     // The DLL sets one of these when it has finished starting up.
-    const std::wstring tag = L"Local\\PegglePvP-" + std::to_wstring(pid);
+    const std::wstring tag = std::wstring(L"Local\\") + mod.tag + L"-" + std::to_wstring(pid);
     Handle ready(CreateEventW(nullptr, TRUE, FALSE, (tag + L"-ready").c_str()));
     Handle failed(CreateEventW(nullptr, TRUE, FALSE, (tag + L"-failed").c_str()));
-    if (!ready || !failed) return Fail("Could not prepare the mod. Nothing was changed.");
+    if (!ready || !failed) return Fail("Could not prepare the mod. It was not loaded.");
 
     // kernel32 has the same address in every 32-bit process until Windows restarts.
     auto load = reinterpret_cast<LPTHREAD_START_ROUTINE>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW")));
     const SIZE_T bytes = (dll.size() + 1) * sizeof(wchar_t);
-    void* remote = VirtualAllocEx(game.h, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!load || !remote) return Fail("Could not reserve memory in Peggle. Nothing was loaded.");
-    if (!WriteProcessMemory(game.h, remote, dll.c_str(), bytes, nullptr)) {
-        VirtualFreeEx(game.h, remote, 0, MEM_RELEASE);
-        return Fail("Could not write to Peggle's memory. Nothing was loaded.");
+    void* remote = VirtualAllocEx(game, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!load || !remote) return Fail("Could not reserve memory in Peggle. The mod was not loaded.");
+    if (!WriteProcessMemory(game, remote, dll.c_str(), bytes, nullptr)) {
+        VirtualFreeEx(game, remote, 0, MEM_RELEASE);
+        return Fail("Could not write to Peggle's memory. The mod was not loaded.");
     }
-    Handle thread(CreateRemoteThread(game.h, nullptr, 0, load, remote, 0, nullptr));
+    Handle thread(CreateRemoteThread(game, nullptr, 0, load, remote, 0, nullptr));
     if (!thread) {
-        VirtualFreeEx(game.h, remote, 0, MEM_RELEASE);
-        return Fail("Windows or your antivirus blocked loading the mod. Nothing was loaded.");
+        VirtualFreeEx(game, remote, 0, MEM_RELEASE);
+        return Fail("Windows or your antivirus blocked loading the mod.");
     }
     if (WaitForSingleObject(thread.h, 20000) != WAIT_OBJECT_0)
         return Fail("Peggle did not respond in time. Restart Peggle before trying again.");
     DWORD module = 0;
     GetExitCodeThread(thread.h, &module);
-    VirtualFreeEx(game.h, remote, 0, MEM_RELEASE);
-    if (WaitForSingleObject(game.h, 0) == WAIT_OBJECT_0) return Fail("Peggle closed while the mod was loading.");
-    if (!module) return Fail("Peggle could not load PegglePvP.dll. Your antivirus may have blocked it.");
+    VirtualFreeEx(game, remote, 0, MEM_RELEASE);
+    if (WaitForSingleObject(game, 0) == WAIT_OBJECT_0) return Fail("Peggle closed while the mod was loading.");
+    if (!module) {
+        printf("\nPeggle could not load %ls. Your antivirus may have blocked it.\n", mod.dll);
+        return 1;
+    }
 
-    HANDLE waits[] = {ready.h, failed.h, game.h};
+    HANDLE waits[] = {ready.h, failed.h, game};
     switch (WaitForMultipleObjects(3, waits, FALSE, 15000)) {
     case WAIT_OBJECT_0:
-        printf("\nThe mod is loaded. Press F8 in Peggle to open its menu.\n");
+        printf("The %s is loaded. %s\n", mod.name, mod.hint);
         return 0;
     case WAIT_OBJECT_0 + 1:
-        return Fail("The mod could not start, so it turned itself off. Peggle still works normally.\n"
-                    "The reason is in PegglePvP.log, next to this launcher.");
+        printf("\nThe %s could not start, so it turned itself off. Peggle still works normally.\n"
+               "The reason is in %s, next to this launcher.\n", mod.name, mod.log);
+        return 1;
     case WAIT_OBJECT_0 + 2:
-        return Fail("Peggle closed while the mod was starting. See PegglePvP.log, next to this launcher.");
+        printf("\nPeggle closed while the %s was starting. See %s, next to this launcher.\n", mod.name, mod.log);
+        return 1;
     default:
-        return Fail("The mod was loaded but did not report back. See PegglePvP.log, next to this launcher.");
+        printf("\nThe %s was loaded but did not report back. See %s, next to this launcher.\n", mod.name, mod.log);
+        return 1;
     }
 }
 

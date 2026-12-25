@@ -1,5 +1,5 @@
 // Tests ui.cpp against a hidden window and a recording renderer.
-// Usage: test_ui [output folder for BMP previews]
+// Usage: test_ui [output folder for BMP previews] [800x600 32-bit BMP to draw on]
 #define NOMINMAX
 #include <windows.h>
 #undef DrawText
@@ -53,13 +53,31 @@ static bool InBounds() {
         }
     return true;
 }
+static uint32_t ColorOf(const char* s) { // of the first text containing s
+    for (const Call& c : g_calls) if (c.text && c.s.find(s) != std::string::npos) return c.color;
+    return 0;
+}
+static int Contrast(uint32_t a, uint32_t b) { // WCAG contrast ratio, times 10
+    const auto lum = [](uint32_t c) {
+        double l = 0; const double k[] = {.0722, .7152, .2126};
+        for (int i = 0; i < 3; ++i) {
+            const double s = ((c >> (8 * i)) & 255) / 255.0;
+            l += k[i] * (s <= .03928 ? s / 12.92 : std::pow((s + .055) / 1.055, 2.4));
+        }
+        return l + .05;
+    };
+    const double x = lum(a), y = lum(b);
+    return (int)(10 * std::max(x, y) / std::min(x, y));
+}
 static bool Shows(const char* s) {
     for (const Call& c : g_calls) if (c.text && c.s.find(s) != std::string::npos) return true;
     return false;
 }
 static int CountPegs(uint32_t color) {
     int n = 0;
-    for (const Call& c : g_calls) n += !c.text && c.w == ui::kMiniPeg && c.h == ui::kMiniPeg && c.color == color;
+    // Orange and purple are 5x5, blue is 3x3, green is a plus drawn as two bars.
+    const int w = color == ui::kBlue ? 3 : 5, h = color == ui::kGreen ? 1 : w;
+    for (const Call& c : g_calls) n += !c.text && c.w == w && c.h == h && c.color == color;
     return n;
 }
 
@@ -99,7 +117,24 @@ static void Type(const char* s) {
 }
 static void Focus(int item) { for (int i = 0; i < 20 && ui::g.focus != item; ++i) Press(VK_DOWN); }
 
+static std::vector<uint32_t> g_photo; // a real screenshot, if one was given
+static void LoadPhoto(const char* path) {
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "rb") || !f) return;
+    BITMAPFILEHEADER h; BITMAPINFOHEADER b;
+    if (fread(&h, sizeof h, 1, f) == 1 && fread(&b, sizeof b, 1, f) == 1 && b.biBitCount == 32 &&
+        b.biWidth == 800 && std::abs(b.biHeight) == 600) {
+        g_photo.resize(800 * 600);
+        for (int y = 0; y < 600; ++y) {
+            const int row = b.biHeight > 0 ? 599 - y : y;
+            fseek(f, (long)h.bfOffBits + row * 3200, SEEK_SET);
+            if (fread(&g_photo[y * 800], 4, 800, f) != 800) { g_photo.clear(); break; }
+        }
+    }
+    fclose(f);
+}
 static void Backdrop() {
+    if (!g_photo.empty()) { std::copy(g_photo.begin(), g_photo.end(), g_px); return; }
     for (int y = 0; y < 600; ++y) for (int x = 0; x < 800; ++x)
         g_px[y * 800 + x] = 0x305070 + ((uint32_t)(y / 8) << 8) + (uint32_t)(x / 16);
 }
@@ -122,6 +157,7 @@ static void Save(const std::string& path) {
 
 int main(int argc, char** argv) {
     const std::string out = argc > 1 ? argv[1] : ".";
+    if (argc > 2) LoadPhoto(argv[2]);
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 800; bi.bmiHeader.biHeight = -600;
     bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
@@ -154,6 +190,7 @@ int main(int argc, char** argv) {
     // Open: menu keys are swallowed, others pass.
     CHECK(!Press('A')); CHECK(!Chr('a')); CHECK(!Press(VK_TAB)); CHECK(!Press(VK_LEFT));
     CHECK(Press(VK_F5));
+    CHECK(Press(VK_F9)); // no match, no panel: the key is the game's
     CHECK(SendMessageA(g_wnd, WM_GETTEXTLENGTH, 0, 0) == 1);
 
     // Text entry and limits.
@@ -197,11 +234,17 @@ int main(int argc, char** argv) {
     Render(v, NetState::Listening);
     CHECK(!ui::Enabled(ui::HostBtn) && !ui::Enabled(ui::StartBtn) && ui::Enabled(ui::LeaveBtn));
     CHECK(ui::Enabled(ui::g.focus));
-    v.phase = Phase::Lobby; v.theirName = "Alex"; v.isHost = false;
+    v.phase = Phase::Lobby; v.theirName = "Alex"; v.myName = "Sam 1"; v.isHost = false;
+    ui::g.notices.clear(); ui::Notice("Alex joined");
     Render(v, NetState::Connected); CHECK(!ui::Enabled(ui::StartBtn)); CHECK(Shows("Waiting for the host"));
+    CHECK(ColorOf("Sam 1 (you)") == kPlayer2Color && ColorOf("Alex") == kPlayer1Color);
+    CHECK(ColorOf("Alex joined") == kPlayer1Color);
+    Save(out + "/lobby_joiner.bmp");
+    CHECK(Contrast(kPlayer1Color, 0x101830) >= 70 && Contrast(kPlayer2Color, 0x101830) >= 70);
     v.phase = Phase::Waiting; Render(v, NetState::Listening);
     v.phase = Phase::Lobby; v.isHost = true;
-    Render(v, NetState::Connected); CHECK(ui::g.focus == ui::StartBtn); Save(out + "/menu_lobby.bmp");
+    Render(v, NetState::Connected); CHECK(ui::g.focus == ui::StartBtn);
+    CHECK(ColorOf("Sam 1 (you)") == kPlayer1Color && ColorOf("Alex") == kPlayer2Color); Save(out + "/menu_lobby.bmp");
     CHECK(!Down(VK_RETURN)); CHECK(!ui::g.open);
     CHECK(!Chr('\r')); CHECK(!Down(VK_RETURN, true)); CHECK(!Up(VK_RETURN)); // tail of the closing key
     CHECK(Press(VK_RETURN)); CHECK(Chr('\r'));                               // next press is the game's
@@ -224,9 +267,26 @@ int main(int argc, char** argv) {
     CHECK(!ui::g.open); // play closes the menu
     CHECK(CountPegs(ui::kOrange) == live[1] && CountPegs(ui::kBlue) == live[0]);
     CHECK(CountPegs(ui::kPurple) == live[2] && CountPegs(ui::kGreen) == live[3]);
-    CHECK(Shows("Alex") && Shows("Orange 13") && Shows("Balls 7") && Shows("Incoming +4"));
-    ui::Notice("Sent 3 orange pegs"); ui::Notice("Blocked an attack!");
+    CHECK(Shows("Alex") && Shows("13") && Shows("7") && Shows("Incoming") && Shows("+4"));
+    { // Parts of Peggle's screen the panel must leave alone.
+        const RECT keep[] = {{100, 0, 800, 600},  // playfield, scores, gun, Fever Meter, replay
+                             {0, 0, 85, 160},     // number of balls left
+                             {0, 528, 85, 600}};  // menu button
+        const RECT panel = {ui::kPanelX, ui::kPanelY, ui::kPanelX + ui::kPanelW, ui::kPanelY + ui::kPanelH};
+        RECT hit;
+        for (const RECT& r : keep) CHECK(!IntersectRect(&hit, &r, &panel));
+        for (const Call& d : g_calls) // everything drawn for the panel stays inside it
+            if (d.x < 100) CHECK(d.x >= panel.left && d.y >= panel.top && d.x + d.w <= panel.right && d.y + d.h <= panel.bottom);
+    }
+    ui::g.notices.clear();
+    CHECK(!Press(VK_F9)); Render(v, NetState::Connected); CHECK(!Shows("Alex") && CountPegs(ui::kBlue) == 0);
+    CHECK(!Down(VK_F9)); CHECK(!Down(VK_F9, true)); CHECK(!Up(VK_F9));
+    Render(v, NetState::Connected); CHECK(Shows("Alex"));
+    CHECK(ColorOf("Alex") == kPlayer2Color);
+    ui::g.notices.clear();
+    ui::Notice("Incoming: 4"); ui::Notice("Sent 3"); ui::Notice("Go!");
     Render(v, NetState::Connected); Save(out + "/play.bmp");
+    CHECK(ColorOf("Incoming: 4") == kPlayer2Color && ColorOf("Sent 3") == kPlayer1Color && ColorOf("Go!") == ui::kWhite);
 
     // Hostile values from the other PC stay on screen.
     MatchView bad = v;
@@ -248,8 +308,16 @@ int main(int argc, char** argv) {
 
     // Results.
     v.mine.orangeLeft = 0; v.incoming = 0;
-    v.phase = Phase::Won; Render(v, NetState::Connected); CHECK(Shows("YOU WIN!") && Shows("Rematch")); Save(out + "/won.bmp");
+    v.phase = Phase::Won; Render(v, NetState::Connected); CHECK(Shows("YOU WIN!") && Shows("Rematch"));
+    CHECK(Shows("cleared the board") && Shows("13 orange left") && Shows("Sam 1 (you)")); Save(out + "/won.bmp");
     v.phase = Phase::Lost; Render(v, NetState::Connected); CHECK(Shows("YOU LOSE"));
+    v.mine.ballsLeft = -1; Render(v, NetState::Connected); CHECK(Shows("left the level")); Save(out + "/forfeit.bmp");
+    v.mine.ballsLeft = 3; v.theirs.ballsLeft = -1; Render(v, NetState::Connected);
+    CHECK(Shows("left the level") && !Shows("-1")); v.theirs.ballsLeft = 7;
+    MatchView tie = v; tie.phase = Phase::Lost; tie.isHost = false; tie.theirs.orangeLeft = 0;
+    tie.mine.score = 64220; tie.theirs.score = 133620;
+    Render(tie, NetState::Connected); CHECK(Shows("score 64220") && Shows("score 133620")); Save(out + "/tie_joiner.bmp");
+    tie.myName = tie.theirName = std::string(24, 'W'); Render(tie, NetState::Connected); CHECK(Shows("(you)"));
     v.phase = Phase::Draw; Render(v, NetState::Connected); CHECK(Shows("DRAW"));
     Press(VK_F8); CHECK(ui::g.focus == ui::RematchBtn); Press(VK_RETURN); CHECK(ui::TakeCommands().rematch);
     v.phase = Phase::Disconnected; Render(v, NetState::Closed); CHECK(Shows("DISCONNECTED")); Save(out + "/disconnected.bmp");

@@ -3,9 +3,8 @@
 A 1v1 mod for Peggle Deluxe 1.01 on PC. Both players clear the same level, each in their own
 game, and big shots turn some of the other player's blue pegs orange. A co-op mode is planned.
 
-**Work in progress: this does not build or run yet.** The networking, match rules, in-game menu
-and launcher are written and tested outside the game. The part that connects them to Peggle is
-still being written.
+**Work in progress.** A full 1v1 match has been played in the real game against the included practice
+bot. It has not been tested between two PCs yet.
 
 Each player needs their own copy of Peggle Deluxe. This repository contains no game files.
 

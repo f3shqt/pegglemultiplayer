@@ -27,7 +27,7 @@ if ($Test) {
 
 $dist = Join-Path $PSScriptRoot 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
-foreach ($f in 'PegglePvP.dll', 'PeggleLauncher.exe') {
+foreach ($f in 'PegglePvP.dll', 'PeggleLauncher.exe', 'PeggleBot.exe') {
     try { Copy-Item (Join-Path $BuildDir "Release\$f") $dist -Force }
     catch { throw "Could not replace $f in dist. Close Peggle and the launcher, then try again." }
 }

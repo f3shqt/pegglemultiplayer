@@ -8,10 +8,25 @@
 //
 // "Cleared all orange" is stored as orangeLeft == 0 in view_.mine / view_.theirs.
 //
-// The caller should report a finished shot in this order:
-//   OnShotFinished, then OnBoardCleared or OnOutOfBalls.
-// Other orders still agree on both sides, but may use the score and orange
-// count from before that last shot.
+// Leaving or restarting the level is a third fact, "forfeited", stored as
+// ballsLeft == kForfeited. A player can hold only one of the three.
+//
+// Cancelled starts: a Forfeit from a player who was not Ready yet means "I
+// could not load the level", so nobody wins and both return to the lobby. Each
+// side sends exactly one Forfeit per cancelled start. The side that began it
+// waits in the lobby for the other's (mine.ballsLeft == kForfeited meanwhile),
+// so nothing left over from the cancelled start can reach the next one.
+//
+// Clearing the board can be reported in either order:
+//   OnBoardChanged + OnBoardCleared as the last orange peg is hit, and
+//   OnShotFinished much later (Extreme Fever), or
+//   OnShotFinished, then OnBoardCleared.
+// Whichever comes first ends our side of the round: it sends our board and then
+// Finished, and freezes that board. So both PCs break a tie with the same two
+// scores, and the rest of the shot changes nothing.
+// Out of balls is always OnShotFinished, then OnOutOfBalls.
+//
+// Boards are replaced whole, never merged: the game can bring a peg back.
 #include "pvp.h"
 
 #include <algorithm>
@@ -21,15 +36,18 @@ namespace pvp {
 namespace {
 
 // Numbers: a level has 25 orange pegs and 10 balls, so a player has to clear
-// about 2.5 orange per ball. An ordinary shot (under 12 pegs) sends nothing;
-// a strong one sends 1-3 and only an exceptional one sends the cap of 4. No
-// more than 4 land per shot taken, and no more than 8 can wait, so a fast or
-// lucky opponent cannot bury someone who is still playing.
+// about 2.5 orange per ball. A weak shot (under 8 pegs) sends nothing, a good
+// one 1-2 and only an exceptional one the cap of 4. In a real winning game of
+// 11 shots this sends 7. No more than 4 land per shot taken, and no more than
+// 8 can wait, so a fast or lucky opponent cannot bury someone still playing.
 constexpr int kMaxAttack = 4;
 constexpr int kMaxLandingPerShot = 4;
 constexpr int kMaxQueued = 8;
 
 constexpr size_t kMaxName = 24;
+constexpr int kForfeited = -1; // in BoardState::ballsLeft
+
+bool Forfeited(const BoardState& b) { return b.ballsLeft == kForfeited; }
 
 bool IsOver(Phase p) {
     return p == Phase::Won || p == Phase::Lost || p == Phase::Draw;
@@ -71,12 +89,15 @@ Phase Compare(int mine, int theirs) { // higher is better
 // Re-evaluates the result after any new fact. A result can be corrected once,
 // when the opponent's "cleared" crossed ours on the wire.
 void Resolve(MatchView& v, MatchActions& a, bool meOut, bool theyOut) {
-    if (v.phase != Phase::Playing && !IsOver(v.phase)) return;
+    const bool iLeft = Forfeited(v.mine), theyLeft = Forfeited(v.theirs);
+    if (v.phase != Phase::Playing && !IsOver(v.phase) && !iLeft && !theyLeft) return;
 
     const bool iCleared = v.mine.orangeLeft == 0;
     const bool theyCleared = v.theirs.orangeLeft == 0;
     Phase result;
-    if (iCleared && theyCleared) {
+    if (iLeft || theyLeft) {
+        result = iLeft && theyLeft ? Phase::Draw : theyLeft ? Phase::Won : Phase::Lost;
+    } else if (iCleared && theyCleared) {
         result = Compare(v.mine.score, v.theirs.score);
     } else if (iCleared || theyCleared) {
         result = iCleared ? Phase::Won : Phase::Lost;
@@ -91,15 +112,27 @@ void Resolve(MatchView& v, MatchActions& a, bool meOut, bool theyOut) {
     v.phase = result;
     v.incoming = 0;
     a.convertBlue = 0;
+    if (iLeft != theyLeft)
+        a.notices.push_back((iLeft ? "You" : v.theirName) + " left the level");
     a.notices.push_back(result == Phase::Won    ? "You win!"
                         : result == Phase::Lost ? v.theirName + " wins!"
                                                 : "Draw!");
 }
 
+// Back to the lobby after a cancelled start.
+void CancelStart(MatchView& v, MatchActions& a, bool waitForPeer) {
+    v.phase = Phase::Lobby;
+    v.mine = v.theirs = BoardState();
+    if (waitForPeer) v.mine.ballsLeft = kForfeited;
+    v.incoming = v.sentTotal = 0;
+    a.convertBlue = 0;
+    a.loadLevel = false;
+}
+
 } // namespace
 
 int Match::AttackFor(int pegsHit, int orangeHit) {
-    int n = pegsHit >= 30 ? 4 : pegsHit >= 22 ? 3 : pegsHit >= 16 ? 2 : pegsHit >= 12 ? 1 : 0;
+    int n = pegsHit >= 28 ? 4 : pegsHit >= 20 ? 3 : pegsHit >= 14 ? 2 : pegsHit >= 8 ? 1 : 0;
     if (orangeHit >= 5) ++n; // a precise shot counts too
     return std::min(n, kMaxAttack);
 }
@@ -138,6 +171,10 @@ void Match::HostStart(const LevelRef& level) {
         return;
     }
     if (view_.phase != Phase::Lobby && !IsOver(view_.phase)) return;
+    if (view_.phase == Phase::Lobby && Forfeited(view_.mine)) {
+        actions_.notices.push_back("Still cancelling the last start, try again");
+        return;
+    }
 
     Message m = Make(MsgType::Start);
     m.level = level;
@@ -195,6 +232,7 @@ void Match::OnShotFinished(const ShotResult& r) {
         // What is left lands now, between shots. The board we report already
         // counts it, so both sides hold the same orange total.
         int landing = meOut_ ? 0 : std::min(view_.incoming, kMaxLandingPerShot);
+        if (r.after.ballsLeft <= 0) landing = 0; // that was our last ball
         if (!r.after.pegs.empty()) landing = std::min(landing, BluePegsLeft(r.after));
         if (landing > 0) {
             view_.incoming -= landing;
@@ -232,6 +270,39 @@ void Match::OnOutOfBalls() {
     Resolve(view_, actions_, meOut_, theyOut_);
     if (view_.phase == Phase::Playing)
         actions_.notices.push_back("Out of balls, waiting for " + view_.theirName);
+}
+
+void Match::OnBoardChanged(const BoardState& b) {
+    if (view_.phase != Phase::Playing && !(view_.phase == Phase::Loading && meReady_)) return;
+    if (meOut_ || view_.mine.orangeLeft == 0) return;
+    view_.mine = b;
+    view_.mine.orangeLeft = std::max(0, b.orangeLeft);
+    view_.mine.ballsLeft = std::max(0, b.ballsLeft);
+    actions_.send.push_back(MakeBoard(view_.mine));
+    if (view_.mine.orangeLeft > 0) return;
+    actions_.send.push_back(Make(MsgType::Finished));
+    Resolve(view_, actions_, meOut_, theyOut_);
+}
+
+void Match::OnLevelAborted() {
+    if (view_.phase == Phase::Loading && !meReady_) {
+        OnLoadFailed("Start cancelled");
+        return;
+    }
+    if (view_.phase != Phase::Playing && view_.phase != Phase::Loading) return;
+    // Our result is already in: leaving changes nothing.
+    if (meOut_ || view_.mine.orangeLeft == 0) return;
+    view_.mine.ballsLeft = kForfeited;
+    actions_.send.push_back(Make(MsgType::Forfeit));
+    Resolve(view_, actions_, meOut_, theyOut_);
+}
+
+void Match::OnLoadFailed(const std::string& why) {
+    if (view_.phase != Phase::Loading) return;
+    if (meReady_) { OnLevelAborted(); return; }
+    actions_.send.push_back(Make(MsgType::Forfeit));
+    CancelStart(view_, actions_, true);
+    actions_.notices.push_back(why.empty() ? "The level could not be loaded" : why);
 }
 
 void Match::RequestRematch() {
@@ -280,9 +351,9 @@ void Match::OnMessage(const Message& m) {
         return;
 
     case MsgType::Ready:
-        if (view_.phase != Phase::Loading || theyReady_) return;
-        theyReady_ = true;
-        if (meReady_) {
+        if (!inGame || theyReady_) return;
+        theyReady_ = true; // also after we forfeited while they were loading
+        if (meReady_ && view_.phase == Phase::Loading) {
             view_.phase = Phase::Playing;
             actions_.notices.push_back("Go!");
             Resolve(view_, actions_, meOut_, theyOut_);
@@ -292,8 +363,10 @@ void Match::OnMessage(const Message& m) {
     case MsgType::Board:
         if (!inGame) return;
         // Once they have cleared the board, nothing may undo it.
-        if (view_.phase != Phase::Loading && view_.theirs.orangeLeft == 0) return;
+        if (theyReady_ && view_.theirs.orangeLeft == 0) return;
+        if (Forfeited(view_.theirs)) return;
         view_.theirs = m.board;
+        view_.theirs.ballsLeft = std::max(0, m.board.ballsLeft);
         view_.theirs.orangeLeft = std::max(0, m.board.orangeLeft);
         Resolve(view_, actions_, meOut_, theyOut_);
         return;
@@ -319,6 +392,23 @@ void Match::OnMessage(const Message& m) {
         theyOut_ = true;
         if (view_.phase == Phase::Playing)
             actions_.notices.push_back(view_.theirName + " is out of balls");
+        Resolve(view_, actions_, meOut_, theyOut_);
+        return;
+
+    case MsgType::Forfeit:
+        if (view_.phase == Phase::Lobby) { // the answer to our own cancelled start
+            view_.mine = BoardState();
+            return;
+        }
+        if (!inGame) return;
+        if (!theyReady_) {
+            if (!Forfeited(view_.mine)) actions_.send.push_back(Make(MsgType::Forfeit));
+            CancelStart(view_, actions_, false);
+            actions_.notices.push_back(view_.theirName + " could not load the level");
+            return;
+        }
+        if (theyOut_ || view_.theirs.orangeLeft == 0) return; // their result was already in
+        view_.theirs.ballsLeft = kForfeited;
         Resolve(view_, actions_, meOut_, theyOut_);
         return;
 

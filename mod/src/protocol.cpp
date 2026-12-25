@@ -154,6 +154,7 @@ bool ReadBody(Reader& r, Message& m) {
     case MsgType::Bye:
     case MsgType::Ping:
     case MsgType::Pong:
+    case MsgType::Forfeit:
         return true;
     }
     return false;
@@ -199,7 +200,7 @@ DecodeResult Decode(std::vector<uint8_t>& buf, Message& out) {
     const uint32_t len = uint32_t(buf[0]) | uint32_t(buf[1]) << 8 | uint32_t(buf[2]) << 16 | uint32_t(buf[3]) << 24;
     if (len < 1 || len > kMaxFrame) return DecodeResult::Bad;
     if (buf.size() < 5) return DecodeResult::NeedMore;
-    if (buf[4] < uint8_t(MsgType::Hello) || buf[4] > uint8_t(MsgType::Pong)) return DecodeResult::Bad;
+    if (buf[4] < uint8_t(MsgType::Hello) || buf[4] > uint8_t(MsgType::Forfeit)) return DecodeResult::Bad;
     if (buf.size() - 4 < len) return DecodeResult::NeedMore;
 
     Message m;

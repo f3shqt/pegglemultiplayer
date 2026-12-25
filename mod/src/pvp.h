@@ -15,6 +15,10 @@ namespace pvp {
 constexpr uint16_t kProtocolVersion = 1;
 constexpr uint16_t kDefaultPort = 27500;
 
+// Player 1 is the host, player 2 the joiner. Neither color matches a peg color.
+constexpr uint32_t kPlayer1Color = 0xFFFFE14D;  // yellow
+constexpr uint32_t kPlayer2Color = 0xFFFF7AC8;  // pink
+
 enum class PegType : uint8_t { Blue = 0, Orange = 1, Purple = 2, Green = 3 };
 
 struct Peg {
@@ -125,6 +129,10 @@ public:
     void HostStart(const LevelRef& level);       // host picked a level
     void OnLevelLoaded(const BoardState& b);
     void OnShotFinished(const ShotResult& r);    // all balls gone, board settled
+    // Called the moment the last orange peg is hit, so usually BEFORE OnShotFinished for
+    // that shot (Extreme Fever can run for 10+ seconds). Report the current board through
+    // OnBoardChanged first: if both players clear at once, those scores break the tie.
+    // Must also work when called after OnShotFinished, and only counts once per level.
     void OnBoardCleared();
     void OnOutOfBalls();
     void OnBoardChanged(const BoardState& b);    // after an attack was applied: real board, resent to the peer
@@ -155,7 +163,7 @@ struct Events {
     void (*onLevelAborted)() = nullptr;               // match level restarted or left by the player
     void (*onShotStarted)() = nullptr;
     void (*onShotFinished)(const ShotResult&) = nullptr;
-    void (*onBoardCleared)() = nullptr;
+    void (*onBoardCleared)() = nullptr;               // last orange peg hit (StartFever), mid-shot
     void (*onOutOfBalls)() = nullptr;
     void (*onDraw)(void* graphics) = nullptr;         // Sexy::Graphics*, after the board draws
 };

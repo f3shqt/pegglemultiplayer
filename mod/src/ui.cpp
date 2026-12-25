@@ -24,18 +24,21 @@ constexpr int kScreenW = 800, kScreenH = 600;
 
 constexpr int kTextH = 16;
 
-// Opponent panel: top-right corner, away from the gun (top centre) and bucket.
-constexpr int kPanelX = 636, kPanelY = 8, kPanelW = 156, kPanelH = 194;
-constexpr int kPanelPad = 6, kPanelLine = 18;
-constexpr int kMiniW = kPanelW - 2 * kPanelPad, kMiniH = kMiniW * kScreenH / kScreenW;
-constexpr int kMiniPeg = 4;
+// Opponent panel: over the tube of spare balls on the left edge. That is the one
+// part of Peggle's screen that repeats something else: the number above it already
+// says how many balls are left. Scores, Fever Meter, buttons and pegs stay clear.
+constexpr int kPanelX = 2, kPanelY = 168, kPanelW = 94, kPanelH = 174;
+constexpr int kPanelPad = 4, kPanelLine = 17;
+constexpr int kMiniW = kPanelW - 2 * kPanelPad, kMiniH = 74;
+constexpr int kMiniPeg = 5; // the largest peg symbol
+constexpr float kMiniMinSpan = 200; // do not blow up a level with only a few pegs
 
 constexpr int kMenuW = 400, kMenuH = 306;
 constexpr int kMenuX = (kScreenW - kMenuW) / 2, kMenuY = (kScreenH - kMenuH) / 2;
 constexpr int kFieldX = kMenuX + 96, kFieldW = kMenuW - 96 - 16;
 constexpr int kRowH = 24, kRowGap = 8;
 
-constexpr int kBannerW = 380, kBannerH = 104;
+constexpr int kBannerW = 400, kBannerH = 124;
 constexpr int kBannerX = (kScreenW - kBannerW) / 2, kBannerY = 236;
 
 constexpr int kNoticeBottom = 572, kNoticeH = 24, kNoticeGap = 4;
@@ -45,7 +48,7 @@ constexpr ULONGLONG kNoticeMs = 4000;
 
 constexpr size_t kMaxName = 24, kMaxAddress = 64, kMaxPort = 5;
 
-constexpr uint32_t kBack = 0xE0101830, kPanelBack = 0xB0101830, kEdge = 0xFF6C8CD0;
+constexpr uint32_t kBack = 0xE0101830, kPanelBack = 0xD0101830, kEdge = 0xFF6C8CD0;
 constexpr uint32_t kFieldBack = 0xFF060A18, kFocus = 0xFFFFD040, kButton = 0xFF2C4684;
 constexpr uint32_t kButtonOff = 0xFF1C2438, kWhite = 0xFFFFFFFF, kDim = 0xFF9AA6C0;
 constexpr uint32_t kOff = 0xFF5C6680, kRed = 0xFFFF6A5A, kGreen = 0xFF60E070;
@@ -61,6 +64,8 @@ struct Hooked { HWND hwnd; WNDPROC next; };
 struct State {
     bool active = false;
     bool open = false;
+    bool hidePanel = false; // F9
+    bool toldAboutF9 = false;
     int focus = Address;
     std::string name = "Player", address, port = std::to_string(kDefaultPort);
     Commands cmd;
@@ -133,6 +138,8 @@ bool Online() {
 }
 
 bool IsResult(Phase p) { return p == Phase::Won || p == Phase::Lost || p == Phase::Draw; }
+
+bool HasPanel(Phase p) { return p == Phase::Loading || p == Phase::Playing || IsResult(p); }
 
 bool Enabled(int item) {
     switch (item) {
@@ -260,6 +267,8 @@ bool OnInput(UINT msg, WPARAM w, LPARAM l) {
                 g.open = !g.open;
                 if (g.open && !Enabled(g.focus)) g.focus = Name;
             }
+        } else if (w == VK_F9 && HasPanel(g.phase)) {
+            if (!repeat) g.hidePanel = !g.hidePanel;
         } else if (g.open && MenuUses(w)) {
             MenuKey(w, repeat);
         } else if (!(repeat && g.held[vk])) { // not a key still held from closing the menu
@@ -353,37 +362,85 @@ void FollowWindow() {
 }
 
 // ---------------------------------------------------------------- drawing
-uint32_t PegColor(PegType t) {
+uint32_t MyColor(const MatchView& v) { return v.isHost ? kPlayer1Color : kPlayer2Color; }
+uint32_t TheirColor(const MatchView& v) { return v.isHost ? kPlayer2Color : kPlayer1Color; }
+
+std::string TheirName(const MatchView& v) { return v.theirName.empty() ? "Opponent" : v.theirName; }
+
+// Player 1 on the left, player 2 on the right, each in their color. Our own name
+// is marked, because both players may use the same one.
+void DrawNames(void* gr, const MatchView& v, int x, int y, int w) {
+    const int half = (w - 8) / 2;
+    const std::string you = " (you)";
+    const std::string me = Clean(v.myName.empty() ? "Player" : v.myName, half - TextW(you)) + you;
+    Centered(gr, v.isHost ? x : x + half + 8, y, half, me, MyColor(v));
+    Centered(gr, v.isHost ? x + half + 8 : x, y, half, TheirName(v), TheirColor(v));
+}
+
+// Every type has its own shape as well as its own color.
+// (x, y) is the top-left corner of a kMiniPeg square.
+void DrawPeg(void* gr, int x, int y, PegType t) {
     switch (t) {
-    case PegType::Orange: return kOrange;
-    case PegType::Purple: return kPurple;
-    case PegType::Green:  return kGreen;
-    default:              return kBlue;
+    case PegType::Orange: // big square
+        game::FillRect(gr, x, y, 5, 5, kOrange);
+        break;
+    case PegType::Purple: // ring
+        game::FillRect(gr, x, y, 5, 5, kPurple);
+        game::FillRect(gr, x + 1, y + 1, 3, 3, kMiniBack);
+        break;
+    case PegType::Green:  // plus sign
+        game::FillRect(gr, x, y + 2, 5, 1, kGreen);
+        game::FillRect(gr, x + 2, y, 1, 5, kGreen);
+        break;
+    default:              // small square
+        game::FillRect(gr, x + 1, y + 1, 3, 3, kBlue);
     }
 }
 
+// Fits the pegs into the mini board, whatever the level's size and position.
+void DrawMini(void* gr, int x, int y, const std::vector<Peg>& pegs) {
+    game::FillRect(gr, x, y, kMiniW, kMiniH, kMiniBack);
+    // Written so that NaN fails too: these numbers come from the other PC.
+    const auto sane = [](const Peg& p) {
+        return p.x >= -kScreenW && p.x <= 2 * kScreenW && p.y >= -kScreenH && p.y <= 2 * kScreenH;
+    };
+    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+    for (const Peg& p : pegs) {
+        if (!sane(p)) continue;
+        x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+        y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+    }
+    const float w = static_cast<float>(kMiniW - 4 - kMiniPeg), h = static_cast<float>(kMiniH - 4 - kMiniPeg);
+    const float scale = std::min(w / std::max(x1 - x0, kMiniMinSpan), h / std::max(y1 - y0, kMiniMinSpan));
+    const float left = x + 2 + (w - (x1 - x0) * scale) / 2, top = y + 2 + (h - (y1 - y0) * scale) / 2;
+    for (const bool blue : {true, false}) // blue pegs never cover the ones that matter
+        for (const Peg& p : pegs)
+            if (!p.cleared && sane(p) && blue == (p.type == PegType::Blue))
+                DrawPeg(gr, static_cast<int>(left + (p.x - x0) * scale),
+                        static_cast<int>(top + (p.y - y0) * scale), p.type);
+}
+
+void Count(void* gr, int x, int y, int n, uint32_t color) {
+    game::FillRect(gr, x + 1, y + 4, 9, 9, color); // stands for an orange peg or a ball
+    Text(gr, x + 16, y, kMiniW - 16, std::to_string(std::max(0, n)), color);
+}
+
 void DrawPanel(void* gr, const MatchView& v) {
-    Box(gr, kPanelX, kPanelY, kPanelW, kPanelH, kPanelBack, kEdge);
+    Box(gr, kPanelX, kPanelY, kPanelW, kPanelH, kPanelBack, TheirColor(v));
     const int x = kPanelX + kPanelPad;
     int y = kPanelY + kPanelPad;
-    Text(gr, x, y, kMiniW, v.theirName.empty() ? "Opponent" : v.theirName, kWhite);
+    Text(gr, x, y, kMiniW, TheirName(v), TheirColor(v));
     y += kPanelLine;
-    Text(gr, x, y, kMiniW, "Orange " + std::to_string(v.theirs.orangeLeft), kOrange);
+    Count(gr, x, y, v.theirs.orangeLeft, kOrange);
     y += kPanelLine;
-    Text(gr, x, y, kMiniW, "Balls " + std::to_string(v.theirs.ballsLeft), kWhite);
-    y += kPanelLine;
-
-    game::FillRect(gr, x, y, kMiniW, kMiniH, kMiniBack);
-    for (const Peg& p : v.theirs.pegs) {
-        // Written so that NaN fails too: these numbers come from the other PC.
-        if (p.cleared || !(p.x >= 0 && p.x <= kScreenW && p.y >= 0 && p.y <= kScreenH)) continue;
-        const int px = x + static_cast<int>(p.x * (kMiniW - kMiniPeg) / kScreenW);
-        const int py = y + static_cast<int>(p.y * (kMiniH - kMiniPeg) / kScreenH);
-        game::FillRect(gr, px, py, kMiniPeg, kMiniPeg, PegColor(p.type));
+    Count(gr, x, y, v.theirs.ballsLeft, kWhite);
+    y += kPanelLine + 1;
+    DrawMini(gr, x, y, v.theirs.pegs);
+    y += kMiniH + 3;
+    if (v.incoming > 0) {
+        Centered(gr, x, y, kMiniW, "Incoming", kRed);
+        Centered(gr, x, y + kPanelLine, kMiniW, "+" + std::to_string(v.incoming), kRed);
     }
-    y += kMiniH + 4;
-    if (v.incoming > 0)
-        Text(gr, x, y, kMiniW, "Incoming +" + std::to_string(v.incoming), kRed);
 }
 
 void DrawBanner(void* gr, const MatchView& v) {
@@ -404,22 +461,47 @@ void DrawBanner(void* gr, const MatchView& v) {
         Centered(gr, x, kBannerY + 62, w, "Press F8 for the 1v1 menu", kDim);
         return;
     }
-    Centered(gr, x, kBannerY + 44, w,
-             "Orange left: you " + std::to_string(v.mine.orangeLeft) + ", them " +
-                 std::to_string(v.theirs.orangeLeft), kWhite);
-    Centered(gr, x, kBannerY + 74, w, "Press F8 and choose Rematch", kDim);
+    DrawNames(gr, v, x, kBannerY + 44, w);
+    // Under each name, what decided the round. Match marks a player who left the
+    // level with a negative ball count.
+    const bool left = v.mine.ballsLeft < 0 || v.theirs.ballsLeft < 0;
+    const bool byScore = !left && v.mine.orangeLeft == v.theirs.orangeLeft;
+    const auto why = [&](const BoardState& b) {
+        if (b.ballsLeft < 0) return std::string("left the level");
+        if (byScore) return "score " + std::to_string(b.score);
+        return b.orangeLeft == 0 && !left ? std::string("cleared the board")
+                                          : std::to_string(b.orangeLeft) + " orange left";
+    };
+    const int half = (w - 8) / 2;
+    Centered(gr, x, kBannerY + 64, half, why(v.isHost ? v.mine : v.theirs), kWhite);
+    Centered(gr, x + half + 8, kBannerY + 64, half, why(v.isHost ? v.theirs : v.mine), kWhite);
+    Centered(gr, x, kBannerY + 96, w, "Press F8 for Rematch or Leave", kDim);
 }
 
-void DrawNotices(void* gr) {
+// Notices arrive as plain text, so tell whose they are from how they start.
+uint32_t NoticeColor(const std::string& text, const MatchView& v) {
+    const auto starts = [&](const std::string& s) { return !s.empty() && text.compare(0, s.size(), s) == 0; };
+    if (v.phase == Phase::Offline || v.phase == Phase::Waiting) return kWhite;
+    for (const char* mine : {"You ", "Sent ", "Blocked", "Out of balls"})
+        if (starts(mine)) return MyColor(v);
+    if (starts("Incoming") || starts(Clean(v.theirName, kNoticeW))) return TheirColor(v);
+    return kWhite;
+}
+
+void DrawNotice(void* gr, int y, const std::string& text, uint32_t color) {
+    const int w = TextW(text) + 24, x = (kScreenW - w) / 2;
+    game::FillRect(gr, x, y, w, kNoticeH, kBack);
+    Centered(gr, x, y + (kNoticeH - kTextH) / 2, w, text, color);
+}
+
+void DrawNotices(void* gr, const MatchView& v) {
     const ULONGLONG now = GetTickCount64();
     g.notices.erase(std::remove_if(g.notices.begin(), g.notices.end(),
                                    [now](const TimedNotice& n) { return now >= n.until; }),
                     g.notices.end());
     int y = kNoticeBottom - static_cast<int>(g.notices.size()) * (kNoticeH + kNoticeGap);
     for (const TimedNotice& n : g.notices) {
-        const int w = TextW(n.text) + 24, x = (kScreenW - w) / 2;
-        game::FillRect(gr, x, y, w, kNoticeH, kBack);
-        Centered(gr, x, y + (kNoticeH - kTextH) / 2, w, n.text, kWhite);
+        DrawNotice(gr, y, n.text, NoticeColor(n.text, v));
         y += kNoticeH + kNoticeGap;
     }
 }
@@ -462,13 +544,12 @@ void DrawMenu(void* gr, const MatchView& v, const std::string& netError) {
 
     std::string status;
     uint32_t color = kWhite;
-    const std::string them = v.theirName.empty() ? "opponent" : v.theirName;
     switch (g.net) {
     case NetState::Idle:       status = "Not connected"; color = kDim; break;
     case NetState::Listening:  status = "Waiting for a player on port " + g.port; break;
     case NetState::Connecting: status = "Connecting to " + g.address; break;
     case NetState::Connected:
-        status = "Connected to " + them;
+        status = "Connected, waiting for the other player";
         color = kGreen;
         break;
     case NetState::Failed:     status = netError.empty() ? "Connection failed" : netError; color = kRed; break;
@@ -480,7 +561,8 @@ void DrawMenu(void* gr, const MatchView& v, const std::string& netError) {
         const size_t space = status.rfind(' ', cut - 1);
         cut = space != std::string::npos && space > 0 ? space : cut - 1;
     }
-    Text(gr, x, y, w, status.substr(0, cut), color);
+    if (g.net == NetState::Connected && !v.theirName.empty()) DrawNames(gr, v, x, y, w);
+    else Text(gr, x, y, w, status.substr(0, cut), color);
     std::string second;
     if (cut < status.size()) second = status.substr(cut + (status[cut] == ' ' ? 1 : 0));
     else if (g.net == NetState::Connected && g.phase == Phase::Lobby)
@@ -536,9 +618,12 @@ void Draw(void* graphics, const MatchView& v, NetState net, const std::string& n
     if (newPhase && Enabled(RematchBtn)) g.focus = RematchBtn;
     if (!Enabled(g.focus)) g.focus = Name;
 
-    if (v.phase == Phase::Loading || v.phase == Phase::Playing || IsResult(v.phase))
-        DrawPanel(graphics, v);
-    DrawNotices(graphics);
+    if (newPhase && v.phase == Phase::Playing && !g.toldAboutF9) {
+        g.toldAboutF9 = true;
+        Notice("F9 hides or shows your opponent's board");
+    }
+    if (HasPanel(v.phase) && !g.hidePanel) DrawPanel(graphics, v);
+    DrawNotices(graphics, v);
     if (g.open) DrawMenu(graphics, v, netError);
     else DrawBanner(graphics, v);
 }

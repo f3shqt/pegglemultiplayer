@@ -70,7 +70,8 @@ static std::vector<Message> Samples() {
     v.push_back(Make(MsgType::Ready));
     v.push_back(BoardMsg(120));
     m = Make(MsgType::Attack); m.count = 9; m.seq = 0x80000001; v.push_back(m);
-    for (MsgType t : {MsgType::Finished, MsgType::OutOfBalls, MsgType::Rematch, MsgType::Bye, MsgType::Ping, MsgType::Pong})
+    for (MsgType t : {MsgType::Finished, MsgType::OutOfBalls, MsgType::Rematch, MsgType::Bye, MsgType::Ping, MsgType::Pong,
+                      MsgType::Forfeit})
         v.push_back(Make(t));
     return v;
 }
@@ -128,7 +129,7 @@ static void TestBadFrames() {
     CHECK(Dec({0, 0, 0, 0}) == DecodeResult::Bad);                      // empty frame
     CHECK(Dec({0xFF, 0xFF, 0xFF, 0xFF}) == DecodeResult::Bad);          // huge frame
     CHECK(Dec({1, 0, 0, 0, 0}) == DecodeResult::Bad);                   // unknown types
-    CHECK(Dec({1, 0, 0, 0, 12}) == DecodeResult::Bad);
+    CHECK(Dec({1, 0, 0, 0, 13}) == DecodeResult::Bad);
     CHECK(Dec({'G', 'E', 'T', ' '}) == DecodeResult::Bad);
 
     // Board layout: 4 length, 1 type, 12 ints, 2 count, then 12 bytes per peg.

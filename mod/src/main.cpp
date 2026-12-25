@@ -16,7 +16,11 @@ namespace {
 
 using namespace pvp;
 
+// Counted in frames, at 100 per second.
 constexpr int kLoadRetryFrames = 600;   // how long to keep trying to open a level
+constexpr int kLoadWaitFrames = 2000;   // how long an opened level may take to be ready
+constexpr int kGoodbyeFrames = 400;     // how long "opponent disconnected" stays up
+constexpr int kLeaveRetryFrames = 100;
 
 HMODULE g_self = nullptr;
 FILE* g_log = nullptr;
@@ -49,7 +53,7 @@ uint32_t RandomSeed() {
 }
 
 struct GameEvent {
-    enum Kind { LevelLoaded, ShotFinished, BoardCleared, OutOfBalls } kind;
+    enum Kind { LevelLoaded, LevelAborted, ShotStarted, ShotFinished, BoardCleared, OutOfBalls } kind;
     ShotResult shot;
 };
 
@@ -62,42 +66,56 @@ struct App {
     bool connected = false;
     bool uiReady = false;
     bool broken = false;
+    bool brokenLeave = false;   // the match level was closed after an error
     unsigned frame = 0;
 
     std::vector<GameEvent> events;
     bool wantLevel = false;     // StartLevel has not succeeded yet
     bool awaitLoad = false;     // StartLevel succeeded, waiting for the pegs
     int loadTries = 0;
+    int loadWait = 0;
     LevelRef level;
+
+    // Match mode protects the player's save, so it stays on for as long as a
+    // match level is open, whatever happens to the connection.
+    bool matchMode = false;
+    bool matchLevel = false;    // a level opened by us is (or is about to be) on screen
+    bool inOwnCall = false;     // inside StartLevel/LeaveLevel: not the player leaving
+    bool shotInPlay = false;
+    bool leaving = false;
+    int leaveWait = 0;
+    int goodbye = 0;
     int pendingConvert = 0;     // attack pegs waiting for a safe moment
 };
 App* g_app = nullptr;
 
 void Notice(const std::string& text) { ui::Notice(text); }
 
+// awaitLoad is kept: a level that is still opening must be seen through, so that
+// HandleRound can close it again.
 void ResetRound() {
     App& a = *g_app;
-    a.wantLevel = a.awaitLoad = false;
+    a.wantLevel = false;
     a.loadTries = 0;
     a.pendingConvert = 0;
 }
 
-void SendBoard(const BoardState& b) {
+void SetMatchMode(bool on) {
     App& a = *g_app;
-    if (!a.net || !a.connected) return;
-    Message m;
-    m.type = MsgType::Board;
-    m.board = b;
-    a.net->Send(m);
+    if (a.matchMode == on) return;
+    a.matchMode = on;
+    game::SetMatchMode(on);
+    Log("match mode %s", on ? "on" : "off");
 }
 
 // Carries out what Match asked for. Match itself sends our board after the
-// level loads and after each shot.
+// level loads, after each shot and after an attack lands.
 void Apply() {
     App& a = *g_app;
     MatchActions act = a.match.TakeActions();
     if (act.loadLevel) {
         ResetRound();
+        a.awaitLoad = a.leaving = a.shotInPlay = false;
         a.level = act.level;
         a.wantLevel = true;
         Log("loading level %d-%d", act.level.stage + 1, act.level.level + 1);
@@ -215,11 +233,14 @@ void HandleNetwork() {
 void HandleLevelLoaded() {
     App& a = *g_app;
     BoardState board;
+    a.shotInPlay = false;
+    if (a.wantLevel) return;            // left over from a cancelled start
     if (!a.awaitLoad) {
-        if (a.match.View().phase == Phase::Playing && game::ReadBoard(board)) {
-            Log("level reloaded during a match");
-            SendBoard(board);
-        }
+        // A second load without us asking is a restart. Match ignores it
+        // unless a match is being played.
+        Log("level loaded again by the player");
+        a.match.OnLevelAborted();
+        Apply();
         return;
     }
     LevelRef now;
@@ -229,8 +250,9 @@ void HandleLevelLoaded() {
     }
     if (!game::ReadBoard(board)) {
         Log("could not read the board after loading");
-        Leave();
-        Notice("The mod could not read this level, so the match was cancelled.");
+        a.awaitLoad = false;
+        a.match.OnLoadFailed("The mod could not read this level. Try another one.");
+        Apply();
         return;
     }
     a.awaitLoad = false;
@@ -241,13 +263,22 @@ void HandleLevelLoaded() {
 
 void HandleGameEvent(const GameEvent& e) {
     App& a = *g_app;
-    if (!a.net) return;                 // normal single player: stay out of the way
     if (e.kind == GameEvent::LevelLoaded) { HandleLevelLoaded(); return; }
     if (a.wantLevel || a.awaitLoad) return; // left over from the previous level
     // Match ignores anything that does not belong to the current game.
     switch (e.kind) {
-    case GameEvent::ShotFinished: a.match.OnShotFinished(e.shot); break;
-    case GameEvent::BoardCleared: a.match.OnBoardCleared(); break;
+    case GameEvent::LevelAborted:
+        Log("the player left or restarted the level");
+        a.match.OnLevelAborted();
+        break;
+    case GameEvent::ShotStarted: a.shotInPlay = true; break;
+    case GameEvent::ShotFinished: a.shotInPlay = false; a.match.OnShotFinished(e.shot); break;
+    case GameEvent::BoardCleared: {     // last orange peg hit; the shot is still running
+        BoardState now;                 // its score breaks the tie if both clear at once
+        if (game::ReadBoard(now)) a.match.OnBoardChanged(now);
+        a.match.OnBoardCleared();
+        break;
+    }
     case GameEvent::OutOfBalls: a.match.OnOutOfBalls(); break;
     default: break;
     }
@@ -256,29 +287,84 @@ void HandleGameEvent(const GameEvent& e) {
 
 void HandleLevelStart() {
     App& a = *g_app;
+    if (a.awaitLoad && ++a.loadWait > kLoadWaitFrames) {
+        Log("the level never became ready");
+        a.awaitLoad = false;
+        a.match.OnLoadFailed("The level took too long to load.");
+        Apply();
+    }
+    if (a.match.View().phase != Phase::Loading) a.wantLevel = false; // cancelled by the other side
     if (!a.wantLevel) return;
+    SetMatchMode(true);
     a.awaitLoad = true;                 // StartLevel may report the load at once
-    if (game::StartLevel(a.level)) {
+    a.loadWait = 0;
+    a.inOwnCall = true;
+    const bool opened = game::StartLevel(a.level);
+    a.inOwnCall = false;
+    if (opened) {
         a.wantLevel = false;
+        a.matchLevel = true;
         return;
     }
     a.awaitLoad = false;
     if (++a.loadTries < kLoadRetryFrames) return;
     Log("could not open the level");
-    Leave();
-    Notice("Peggle could not open that level, so the match was cancelled.");
+    a.wantLevel = false;
+    a.match.OnLoadFailed("Peggle could not open that level. Try another one.");
+    Apply();
+}
+
+// Keeps match mode, the shooting lock and the match level in step with the
+// match, and makes sure the player always gets back to a normal game.
+void HandleRound() {
+    App& a = *g_app;
+    const Phase phase = a.match.View().phase;
+
+    a.goodbye = phase == Phase::Disconnected ? a.goodbye + 1 : 0;
+    const bool goodbyeOver = a.goodbye > kGoodbyeFrames;
+
+    if (a.matchMode) {
+        // Shooting only while the match runs: not before both are ready, not after the end.
+        game::SetInputLocked(phase != Phase::Playing);
+
+        if (!a.wantLevel && !a.awaitLoad) {
+            const bool over = phase == Phase::Won || phase == Phase::Lost || phase == Phase::Draw;
+            const bool stay = phase == Phase::Playing || phase == Phase::Loading || over ||
+                              (phase == Phase::Disconnected && !goodbyeOver);
+            if (!a.matchLevel || !game::InLevel()) { // gone, or it never opened
+                if (a.matchLevel) {     // counts as leaving if a match is still on
+                    a.match.OnLevelAborted();
+                    Apply();
+                }
+                a.matchLevel = a.leaving = a.shotInPlay = false;
+                game::SetInputLocked(false);
+                SetMatchMode(false);
+            } else if (!stay && (!a.leaving || ++a.leaveWait > kLeaveRetryFrames)) {
+                Log("closing the match level");
+                a.leaving = true;
+                a.leaveWait = 0;
+                a.inOwnCall = true;
+                game::LeaveLevel();
+                a.inOwnCall = false;
+            }
+        }
+    }
+    if (goodbyeOver && !a.matchMode) a.match = Match(); // take the banner down
 }
 
 void HandleAttacks() {
     App& a = *g_app;
     if (a.pendingConvert <= 0) return;
     if (a.match.View().phase != Phase::Playing) { a.pendingConvert = 0; return; }
-    if (!game::CanModifyBoard()) return;
+    if (a.shotInPlay || !game::CanModifyBoard()) return;
     const int wanted = std::exchange(a.pendingConvert, 0);
     const int changed = game::ConvertBlueToOrange(wanted, RandomSeed());
     Log("attack: %d of %d pegs changed", changed, wanted);
-    BoardState board;                   // show the opponent the new colors
-    if (changed > 0 && game::ReadBoard(board)) SendBoard(board);
+    BoardState board;                   // the real result, also shown to the opponent
+    if (game::ReadBoard(board)) {
+        a.match.OnBoardChanged(board);
+        Apply();
+    }
 }
 
 HWND FindGameWindow() {
@@ -296,7 +382,9 @@ HWND FindGameWindow() {
     return found;
 }
 
-// An error in the mod must never take the game down with it.
+// An error in the mod must never take the game down with it. This can run inside
+// drawing or inside the board's own code, so it only unlocks shooting. OnFrame
+// closes the level: nowhere else is it safe to remove the board.
 template <class F> void Guard(const char* where, F&& f) {
     if (!g_app || g_app->broken) return;
     try {
@@ -308,11 +396,26 @@ template <class F> void Guard(const char* where, F&& f) {
     }
     if (g_app->broken) {
         Log("error in %s: the mod is off until Peggle restarts", where);
+        try { if (g_app->matchMode) game::SetInputLocked(false); } catch (...) {}
         try { if (g_app->net) g_app->net->Close(); } catch (...) {}
     }
 }
 
 void OnFrame() {
+    if (g_app && g_app->broken) {
+        App& a = *g_app;
+        if (!a.matchMode) return;
+        try {
+            game::SetInputLocked(false); // the frame that failed may have locked it again
+            if (!a.brokenLeave) {        // once: do not trap the player in a held level
+                a.brokenLeave = true;
+                if ((a.matchLevel || a.awaitLoad) && game::InLevel()) game::LeaveLevel();
+            }
+            // Saving stays off until the match level is closed, then goes back on.
+            if (!game::InLevel()) SetMatchMode(false);
+        } catch (...) {}
+        return;
+    }
     Guard("frame", [] {
         App& a = *g_app;
         if (!a.uiReady && a.frame++ % 30 == 0) {
@@ -331,12 +434,16 @@ void OnFrame() {
         for (const GameEvent& e : events) HandleGameEvent(e);
         HandleLevelStart();
         HandleAttacks();
+        HandleRound();
     });
 }
 
 void Queue(GameEvent::Kind kind, const ShotResult* shot = nullptr) {
     Guard("event", [&] {
-        if (!g_app->net) return;
+        // Normal single player: stay out of the way.
+        if (!g_app->net && !g_app->matchMode) return;
+        // Opening a level closes the previous one; that is not the player leaving.
+        if (kind == GameEvent::LevelAborted && g_app->inOwnCall) return;
         GameEvent e{kind, {}};
         if (shot) e.shot = *shot;
         g_app->events.push_back(std::move(e));
@@ -375,6 +482,8 @@ DWORD WINAPI Start(void*) {
         game::Events ev;
         ev.onFrame = OnFrame;
         ev.onLevelLoaded = [] { Queue(GameEvent::LevelLoaded); };
+        ev.onLevelAborted = [] { Queue(GameEvent::LevelAborted); };
+        ev.onShotStarted = [] { Queue(GameEvent::ShotStarted); };
         ev.onShotFinished = [](const ShotResult& r) { Queue(GameEvent::ShotFinished, &r); };
         ev.onBoardCleared = [] { Queue(GameEvent::BoardCleared); };
         ev.onOutOfBalls = [] { Queue(GameEvent::OutOfBalls); };
