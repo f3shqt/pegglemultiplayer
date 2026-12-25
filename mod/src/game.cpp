@@ -47,6 +47,7 @@ constexpr uint32_t kFont = 0x64FFFC;        // FONT_OVERLOAD12OUTLINE
 constexpr uint32_t kColorBlind = 0x650A55;  // bool: use the pegs with symbols
 constexpr uint32_t kClickSound = 0x6502C4;  // SOUND_BUTTON1
 constexpr uint32_t kMainMenuVtable = 0x5FA4FC;
+constexpr uint32_t kLevelInfoVtable = 0x5E0D4C;
 constexpr uint32_t kDuelPicture = 0x650154; // IMAGE_MM_DUEL, used by that button only
 constexpr uint32_t kMenuPanel = 0x650518;   // IMAGE_MM_RIGHT, with all four words painted on it
 constexpr uint32_t kDuelFont = 0x64FFA4;    // FONT_OVERLOAD24: the letters of that picture, without outline
@@ -703,6 +704,8 @@ bool InLevel() {
     return mode >= 1 && mode <= 4;          // not the editor or a replay
 }
 
+bool HasPlayer() { return App() && At<void*>(App(), 0x878); }
+
 bool CurrentLevel(LevelRef& out) {
     if (!InLevel()) return false;
     if (At<int>(Board(), 0xB4) == 4) return false;  // challenges use their own level lists
@@ -785,6 +788,24 @@ bool StartLevel(const LevelRef& level) {
     // next GotFocus has nothing to undo.
     g_skippedLostFocus = !At<uint8_t>(app, 0x4D2);
     return true;
+}
+
+// The game keeps a list of stages (app+858: vector at +10), each with its levels (vector at
+// +5C). A level knows its own place, which tells whether we read the right thing.
+std::string LevelName(int stage, int level) {
+    if (stage < 0 || stage >= kStages || level < 0 || level >= kStageLevels) return {};
+    const auto item = [](void* owner, size_t vector, int count, int i) -> void* {
+        void** const first = owner ? At<void**>(owner, vector) : nullptr;
+        return first && At<void**>(owner, vector + 4) - first == count ? first[i] : nullptr;
+    };
+    void* app = App();
+    void* info = item(item(app ? At<void*>(app, 0x858) : nullptr, 0x10, kStages, stage), 0x5C, kStageLevels, level);
+    if (!info || At<uint32_t>(info, 0) != kLevelInfoVtable || At<int>(info, 0xC) != level || At<int>(info, 0x10) != stage)
+        return {};
+    const uint32_t size = At<uint32_t>(info, 0x44), capacity = At<uint32_t>(info, 0x48);    // std::string at +30
+    if (size > 40 || size > capacity) return {};
+    const char* text = capacity < 16 ? &At<char>(info, 0x34) : At<const char*>(info, 0x34);
+    return text ? std::string(text, size) : std::string();
 }
 
 // Turning it off leaves a finished match board protected and held until the

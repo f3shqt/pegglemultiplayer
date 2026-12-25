@@ -126,4 +126,27 @@ private:
     std::deque<Arrived> steps_;
 };
 
+// Pegs the partner's ball has hit in the shot that is still running. They are only marked:
+// the shot could still end without counting, for example when the partner leaves.
+class TakenPegs {
+public:
+    // The shot the partner is in, or 0 when their ball is not moving. Call after every message.
+    void Follow(uint32_t shot) {
+        if (shot == shot_) return;
+        shot_ = shot;
+        pegs_.clear();
+    }
+    void Add(const Flight& f, size_t pegsInLevel) {
+        if (!shot_ || f.shot != shot_) return;      // too late, or not a shot we know of
+        for (uint16_t id : f.hits)
+            if (id < pegsInLevel && !Has(id)) pegs_.push_back(id);
+    }
+    bool Has(uint16_t id) const { return std::find(pegs_.begin(), pegs_.end(), id) != pegs_.end(); }
+    const std::vector<uint16_t>& Pegs() const { return pegs_; }
+
+private:
+    uint32_t shot_ = 0;
+    std::vector<uint16_t> pegs_;
+};
+
 } // namespace pvp

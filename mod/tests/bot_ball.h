@@ -24,6 +24,7 @@ struct Point { double x, y; };
 struct FlightPath {
     std::vector<Point> path;        // one per tick
     std::vector<int> hits;          // indexes of the pegs it touches, in order
+    std::vector<size_t> hitAt;      // and at which tick
     bool finished = false;          // it left the board at the bottom
 };
 
@@ -51,7 +52,11 @@ inline FlightPath Fly(const std::vector<Peg>& pegs, double angle) {
                 if (gone[i]) continue;
                 const double dx = x - pegs[i].x, dy = y - pegs[i].y, d2 = dx * dx + dy * dy;
                 if (d2 >= (kBallR + kPegR) * (kBallR + kPegR)) continue;
-                if (!touched[i]) { touched[i] = 1; f.hits.push_back(static_cast<int>(i)); }
+                if (!touched[i]) {
+                    touched[i] = 1;
+                    f.hits.push_back(static_cast<int>(i));
+                    f.hitAt.push_back(f.path.size());
+                }
                 const double d = std::sqrt(d2);
                 const double nx = d > 0.001 ? dx / d : 0, ny = d > 0.001 ? dy / d : -1;
                 x = pegs[i].x + nx * (kBallR + kPegR);
@@ -85,6 +90,7 @@ inline FlightPath PathThrough(const std::vector<Peg>& pegs, const std::vector<in
         const Point to{std::clamp<double>(pegs[i].x + side * (kBallR + kPegR), kBallR, pvp::kBoardWidth - kBallR),
                        pegs[i].y - std::sqrt(1 - side * side) * (kBallR + kPegR)};
         arc(to, std::clamp(std::hypot(to.x - at.x, to.y - at.y) / 5, 14.0, 60.0));
+        f.hitAt.push_back(f.path.size());
     }
     const double bottom = pvp::kBoardHeight + kBallR + 1;
     arc({std::clamp<double>(at.x + 40, kBallR, pvp::kBoardWidth - kBallR), bottom},

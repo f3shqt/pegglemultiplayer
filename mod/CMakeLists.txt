@@ -35,7 +35,7 @@ target_link_libraries(PeggleLauncher PRIVATE user32 shell32)
 add_executable(PeggleBot tests/bot.cpp src/match.cpp src/net.cpp src/protocol.cpp)
 target_link_libraries(PeggleBot PRIVATE ws2_32 user32)
 
-# Borderless display mod: a separate DLL that also works without the 1v1 mod.
+# Borderless display mod: a separate DLL that also works without the multiplayer mod.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/display/CMakeLists.txt")
   add_subdirectory(display)
 endif()

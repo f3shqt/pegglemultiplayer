@@ -1,6 +1,8 @@
 // Loads the mods that sit next to it (PegglePvP.dll, PeggleDisplay.dll or both)
 // into a copy of Peggle Deluxe 1.01 that the player has already started. It
 // never opens or changes any game file.
+#include "../src/pvp.h" // the version
+
 #include <windows.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
@@ -17,7 +19,7 @@ namespace {
 constexpr wchar_t kGameExe[] = L"popcapgame1.exe";
 
 // Loaded in this order. The display mod goes first, because it can recreate or
-// resize the window that the 1v1 mod then attaches to.
+// resize the window that the multiplayer mod then attaches to.
 // Each DLL signals the event Local\\<tag>-<pid>-ready or -failed when it has started.
 struct Mod {
     const wchar_t* dll;
@@ -28,7 +30,7 @@ struct Mod {
 };
 const Mod kMods[] = {
     {L"PeggleDisplay.dll", L"PeggleDisplay", "Borderless display mod", "Press F11 to switch it off or on.", "PeggleDisplay.log"},
-    {L"PegglePvP.dll", L"PegglePvP", "1v1 mod", "Press F8 in Peggle to open its menu.", "PegglePvP.log"},
+    {L"PegglePvP.dll", L"PegglePvP", "multiplayer mod", "Press F8 in Peggle to open its menu.", "PegglePvP.log"},
 };
 constexpr wchar_t kTitle[] = L"Peggle Deluxe 1.01";
 
@@ -164,7 +166,7 @@ int Run(DWORD pid, bool checkOnly) {
         mods.push_back(&m);
     }
     if (!checkOnly && mods.empty())
-        return Fail("No mod found. Keep PegglePvP.dll, PeggleDisplay.dll or both in the same folder as this launcher.");
+        return Fail("No mod found next to this launcher. Extract the whole zip first, then start\nPeggleLauncher.exe from the extracted folder.");
 
     if (!pid) {
         auto games = FindGames();
@@ -319,6 +321,7 @@ int wmain(int argc, wchar_t** argv) {
                "  --pid    use this copy when several are running\n");
         result = 2;
     } else {
+        printf("Peggle multiplayer mod, version %u. Both players need the same version.\n", static_cast<unsigned>(pvp::kProtocolVersion));
         result = Run(pid, checkOnly);
     }
     // Keep the window open when started by double-click.

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <set>
 #include <stdexcept>
 
 static int g_checks = 0, g_failed = 0;
@@ -15,7 +16,7 @@ static int g_checks = 0, g_failed = 0;
 struct FakeGame {
     game::Events ev;
     bool inLevel = false, mode = false, locked = false, canModify = true;
-    bool startOk = true, loads = true, lateAbort = false, throwOnRead = false;
+    bool startOk = true, player = true, loads = true, lateAbort = false, throwOnRead = false;
     int startCalls = 0, leaveCalls = 0, leaveDelay = 0, leaving = 0, converted = 0, shortBy = 0;
     bool inFrame = false, throwOnDraw = false;
     int unsafe = 0; // board opened, closed or changed outside onFrame
@@ -68,6 +69,7 @@ bool StartLevel(const LevelRef& l) {
     if (f.lateAbort) f.ev.onLevelAborted(); // or the old board is closed only now
     return true;
 }
+bool HasPlayer() { return f.player; }
 bool CurrentLevel(LevelRef& out) { out = f.level; return f.inLevel; }
 void SetMatchMode(bool on) { f.mode = on; }
 void SetInputLocked(bool on) { f.locked = on; }
@@ -117,7 +119,8 @@ static ui::Commands g_cmd;
 namespace pvp { namespace ui {
 void Init(void*) {}
 void Shutdown() {}
-void Notice(const std::string&) {}
+static std::string g_notices;
+void Notice(const std::string& n) { g_notices += n + "|"; }
 void Draw(void*, const MatchView&, NetState, const std::string&) {
     f.dotsBeforeUi = f.dots.size();
     if (f.throwOnDraw) throw std::runtime_error("test");
@@ -125,6 +128,9 @@ void Draw(void*, const MatchView&, NetState, const std::string&) {
 Commands TakeCommands() { Commands c = g_cmd; g_cmd = Commands(); return c; }
 static std::string g_shownCode;
 void SetCode(const std::string& code) { g_shownCode = code; }
+static LevelRef g_firstLevel;
+static bool g_firstOrder = false;
+void SetLevel(const LevelRef& level, bool inOrder) { g_firstLevel = level; g_firstOrder = inOrder; }
 }}
 static std::string g_generated;
 std::string pvp::GenerateJoinCode() { return g_generated; }
@@ -264,6 +270,54 @@ static Message Fly(uint32_t shot, uint32_t ms, float x, float y) {
     m.flight = {shot, {{ms, {{1, x, y}}}}};
     return m;
 }
+static Message Hits(uint32_t shot, std::vector<uint16_t> ids) {
+    Message m = Fly(shot, 5000, 1, 1);
+    m.flight.hits = std::move(ids);
+    return m;
+}
+// Where the partner's marks are now, as peg numbers. Each peg has its own place on the board.
+static std::set<int> Marks() {
+    std::set<int> found;
+    for (const Peg& p : f.board.pegs)
+        for (const auto& d : f.dots)
+            if (d.x == kBoardLeft + int(p.x) && d.y == kBoardTop + int(p.y)) found.insert(p.id);
+    return found;
+}
+static void Spread() { for (Peg& p : f.board.pegs) { p.x = 40.f + p.id % 15 * 40; p.y = 100.f + p.id / 15 * 50; } }
+static void TestHits() {
+    std::printf("co-op: pegs our ball hits are told at once, each of them once\n");
+    Setup(); GoCoop(); f.board.pegs[3].cleared = true;              // gone before the shot
+    Launch(); f.balls = {{1, 50, 50}}; Frames(10); g_flights.clear();
+    const auto told = [] { std::vector<uint16_t> all; for (auto& t : g_flights) all.insert(all.end(), t.hits.begin(), t.hits.end()); return all; };
+    f.board.pegs[7].cleared = true; Frames(2);
+    CHECK(told() == std::vector<uint16_t>({7}) && f.board.pegs[7].cleared);
+    f.board.pegs[8].cleared = f.board.pegs[9].cleared = true; Frames(10);
+    CHECK(told() == std::vector<uint16_t>({7, 8, 9}));
+    for (int i = 10; i < 90; ++i) f.board.pegs[i].cleared = i != 20; // more than fits in one message
+    Frames(20); CHECK(told().size() == 82 && View().myShots == 1);
+    f.balls.clear(); Land({}); Frames(5); CHECK(told().size() == 82);
+    Launch(); f.balls = {{2, 50, 50}}; Frames(5); f.board.pegs[20].cleared = true; Frames(2);
+    CHECK(told().size() == 83 && g_flights.back().shot == 2);
+
+    std::printf("co-op: pegs the partner's ball hits are marked at once, and removed as before\n");
+    Setup(); GoCoop(); Spread();
+    g_peer.OnShotStarted(); PeerSend(); Frames(2); CHECK(Marks().empty());
+    g_toUs.push_back(Hits(1, {30, 31})); Frames(1); CHECK(Marks() == std::set<int>({30, 31}));
+    g_toUs.push_back(Hits(1, {31, 30, 31, 500, 2047})); g_toUs.push_back(Hits(1, {32})); Frames(1);  // repeated, not on this level
+    CHECK(Marks() == std::set<int>({30, 31, 32}) && !f.board.pegs[30].cleared && !View().mine.pegs[30].cleared);
+    CHECK(View().pool == 11 && View().mine.orangeLeft == 25);
+    Launch(); Frames(1); f.board.pegs[31].cleared = true; Frames(1); // our own ball gets one of them
+    CHECK(Marks() == std::set<int>({30, 32}));
+    PeerLand({30, 33}); Frames(3);                                  // their board decides: 33 too, but not 32
+    CHECK(Marks() == std::set<int>({30, 33}) && !f.board.pegs[30].cleared);
+    g_toUs.push_back(Hits(1, {40})); g_toUs.push_back(Hits(2, {41})); Frames(2);    // too late, too early
+    CHECK(Marks() == std::set<int>({30, 33}));
+    Land({}); Frames(3);
+    CHECK(Marks().empty() && f.board.pegs[30].cleared && f.board.pegs[33].cleared && !f.board.pegs[32].cleared);
+    g_peer.OnShotStarted(); PeerSend(); g_toUs.push_back(Hits(2, {50})); Frames(2); CHECK(Marks() == std::set<int>({50}));
+    g_state = NetState::Closed; Frames(3);                          // gone in the middle of the shot: it does not count
+    CHECK(Marks().empty() && !f.board.pegs[50].cleared && Us() == Phase::Playing && !View().mine.pegs[50].cleared);
+}
 static void TestFlight() {
     std::printf("co-op: our balls are sent while they move, and only then\n");
     Setup(); GoCoop(); Frames(50); CHECK(g_flights.empty());
@@ -317,6 +371,7 @@ static void TestFlight() {
         const auto noise = [&] {
             if (!noisy) return;
             for (int i = 0; i < 5; ++i) g_toUs.push_back(Fly(rng() % 9, rng() % 9999, float(rng() % 700), float(rng() % 600)));
+            for (int i = 0; i < 5; ++i) g_toUs.push_back(Hits(rng() % 5, {uint16_t(rng() % 90), uint16_t(rng() % 2048)}));
             f.balls.assign(rng() % 13, {uint16_t(rng()), float(rng() % 700), float(rng() % 600)});
         };
         const auto step = [&](int n) { while (n-- > 0) { noise(); Frames(1); seen[noisy].push_back(Rulebook()); } };
@@ -394,6 +449,55 @@ static void TestCoop() {
     Go(); CHECK(!f.coopAtStart);
 }
 
+// ------------------------------------------------------------- choosing levels
+static int Ini(const wchar_t* key) { return static_cast<int>(GetPrivateProfileIntW(L"Host", key, -1, NextToUs(L"PegglePvP.ini").c_str())); }
+static void WriteIni(const wchar_t* key, const wchar_t* value) { WritePrivateProfileStringW(L"Host", key, value, NextToUs(L"PegglePvP.ini").c_str()); }
+static void Menu(int spot, bool inOrder, Mode mode = Mode::Versus) {    // what the real menu says in every frame
+    g_cmd.level.stage = spot / kStageLevels; g_cmd.level.level = spot % kStageLevels;
+    g_cmd.rules = Rules(); g_cmd.rules.mode = mode; g_cmd.rules.inOrder = inOrder;
+    if (mode == Mode::Coop) g_cmd.rules.balls = kCoopBalls;
+}
+static int Open() { return f.level.stage * kStageLevels + f.level.level; }
+static int Planned(const MatchView& v) { return v.run.next.level.stage * kStageLevels + v.run.next.level.level; }
+
+static void TestLevels() {
+    std::printf("levels: the partner sees the host's choice, and it is what opens\n");
+    DeleteFileW(NextToUs(L"PegglePvP.ini").c_str());
+    Setup(); CHECK(g_peer.View().run.planned && Planned(g_peer.View()) == 0);
+    Menu(13, true); g_cmd.pick = true; Frames(2); CHECK(Planned(g_peer.View()) == 13 && Ini(L"Stage") == -1);
+    Menu(13, true); g_cmd.start = g_cmd.haveRules = true; Frames(5);
+    CHECK(Us() == Phase::Playing && Them() == Phase::Playing && Open() == 13 && f.startCalls == 1);
+    CHECK(Ini(L"Stage") == 3 && Ini(L"Level") == 4 && Ini(L"InOrder") == 1);
+    std::printf("levels: on to the next one once both agree, with the score\n");
+    Shot(25, 25); CHECK(Us() == Phase::Won && Planned(View()) == 14 && Planned(g_peer.View()) == 14 && Ini(L"Level") == 5);
+    g_cmd.rematch = true; Frames(50); CHECK(Us() == Phase::Won && f.startCalls == 1);
+    g_peer.RequestRematch(); PeerSend(); Frames(6);
+    CHECK(Us() == Phase::Playing && Open() == 14 && f.startCalls == 2 && f.mode && !f.locked);
+    g_peer.OnBoardCleared(); PeerSend(); Frames(3);
+    CHECK(Us() == Phase::Lost && View().run.myWins == 1 && View().run.theirWins == 1 && Planned(View()) == 15);
+    std::printf("levels: the host picks another one at the result, without disconnecting\n");
+    g_peer.RequestRematch(); PeerSend(); Frames(2); CHECK(View().run.theyAgreed);
+    Menu(54, true); g_cmd.pick = true; Frames(3); CHECK(!View().run.theyAgreed && Planned(g_peer.View()) == 54);
+    g_cmd.rematch = true; g_peer.RequestRematch(); PeerSend(); Frames(6); CHECK(Us() == Phase::Playing && Open() == 54);
+    Shot(25, 25); CHECK(View().run.over && View().run.myWins == 1 && View().run.next.fresh && g_peer.View().run.over);
+    std::printf("levels: co-op, in order\n");
+    Setup(); Menu(4, true, Mode::Coop); g_cmd.start = g_cmd.haveRules = true; Frames(5);
+    CHECK(Us() == Phase::Playing && Open() == 4 && f.coopAtStart);
+    g_peer.OnBoardCleared(); PeerSend(); Frames(5); CHECK(Us() == Phase::Won && Planned(View()) == 5);
+    g_cmd.rematch = true; g_peer.RequestRematch(); PeerSend(); Frames(6); CHECK(Us() == Phase::Playing && Open() == 5);
+    std::printf("levels: as the one who joins\n");
+    WriteIni(L"Stage", L"7");
+    Setup(false); g_peer.HostStart({9, 2, 1}, Rules()); PeerSend(); Frames(4);
+    CHECK(Us() == Phase::Playing && Open() == 47 && Ini(L"Stage") == 7);        // only the host's choice is kept
+    Menu(3, false); g_cmd.pick = g_cmd.start = g_cmd.haveRules = true; Frames(4); CHECK(Open() == 47 && f.startCalls == 1);
+    std::printf("levels: the file is only a hint\n");
+    LoadLevel(); CHECK(ui::g_firstLevel.stage == 6 && ui::g_firstLevel.level == 0 && ui::g_firstOrder);
+    WriteIni(L"Stage", L"12"); WriteIni(L"Level", L"-3"); WriteIni(L"InOrder", L"9");
+    LoadLevel(); CHECK(ui::g_firstLevel.stage == 0 && ui::g_firstLevel.level == 0 && !ui::g_firstOrder);
+    WriteIni(L"Stage", L"abc"); LoadLevel(); CHECK(ui::g_firstLevel.stage == 0);
+    DeleteFileW(NextToUs(L"PegglePvP.ini").c_str()); LoadLevel(); CHECK(ui::g_firstLevel.stage == 0 && !ui::g_firstOrder);
+}
+
 int main() {
     std::printf("shooting is locked until both are ready\n");
     Setup(); g_peerLoads = false;
@@ -428,7 +532,7 @@ int main() {
     g_cmd.leave = true; f.leaveDelay = 250; Frames(150);
     CHECK(f.leaveCalls == 2 && f.modeAtLeave && f.mode); // slow: asked again, still protected
     Frames(400);
-    CHECK(!f.inLevel && Normal() && Us() == Phase::Offline && Them() == Phase::Disconnected);
+    CHECK(!f.inLevel && Normal() && Us() == Phase::Offline && Them() == Phase::Won && g_peer.View().linkLost);
 
     std::printf("Leave on the result screen\n");
     Setup(); Go(); Shot(25, 25); CHECK(Us() == Phase::Won);
@@ -438,6 +542,53 @@ int main() {
     Setup(); Go(); g_state = NetState::Closed; Frames(100);
     CHECK(Us() == Phase::Disconnected && f.inLevel && f.locked);
     Frames(400); CHECK(!f.inLevel && Normal() && Us() == Phase::Offline);
+
+    std::printf("the other player leaves: said so, not a lost connection\n");
+    Setup(); ui::g_notices.clear(); Message bye; bye.type = MsgType::Bye; g_toUs.push_back(bye); Frames(3);
+    CHECK(View().end == End::Left && ui::g_notices == "Peer left|"); Frames(500); CHECK(Us() == Phase::Offline);
+
+    std::printf("leaving through our menu: the opponent wins, and keeps the result\n");
+    Setup(); Go(); g_cmd.leave = true; Frames(5);
+    CHECK(Us() == Phase::Offline && !f.inLevel && Normal() && Them() == Phase::Won && g_peer.View().linkLost);
+    Setup(); Go(); g_cmd.host = true; Frames(2); CHECK(Them() == Phase::Won);          // the same by hosting anew
+    Setup(); g_peerLoads = f.loads = false; g_cmd.start = true; Frames(3); g_cmd.leave = true; Frames(2600);
+    CHECK(Us() == Phase::Offline && Normal() && !f.inLevel && Them() == Phase::Disconnected && g_peer.View().end == End::Left); // no game had begun
+    Setup(); GoCoop(); g_cmd.leave = true; Frames(5); CHECK(Them() == Phase::Playing && g_peer.View().linkLost); // co-op plays on
+
+    std::printf("the other one leaves after the result: it stays, also during the fever, until we leave\n");
+    for (bool said : {true, false}) {
+        Setup(); Go(); Shot(25, 25); CHECK(Us() == Phase::Won);
+        if (said) { Message m; m.type = MsgType::Bye; g_toUs.push_back(m); } else g_state = NetState::Closed;
+        Frames(3000); CHECK(Us() == Phase::Won && View().linkLost && f.inLevel && f.locked && f.leaveCalls == 0 && !g_app->connected);
+        g_cmd.rematch = true; Frames(3); CHECK(Us() == Phase::Won);
+        g_cmd.leave = true; Frames(5); CHECK(Us() == Phase::Offline && !f.inLevel && Normal());
+    }
+
+    std::printf("the link is ready between our look and the first message: both still greet\n");
+    Setup(); g_app->match.Begin(true, "Us"); g_app->connected = false; g_app->netState = NetState::Listening; g_toUs.clear();
+    g_peer = Match(); g_peer.Begin(false, "Peer"); g_peer.OnConnected(); PeerSend(); g_state = NetState::Listening;
+    Frames(2); CHECK(Us() == Phase::Waiting); g_state = NetState::Connected; Frames(3);
+    CHECK(Us() == Phase::Lobby && Them() == Phase::Lobby);
+
+    std::printf("different versions: told until the player does something\n");
+    Setup(); g_app->match.OnConnected(); g_app->match = Match(); g_app->match.Begin(true, "Us"); g_app->connected = false;
+    Message old; old.type = MsgType::Hello; old.version = kProtocolVersion - 1; old.name = "Peer"; g_toUs.push_back(old);
+    Frames(5000); CHECK(Us() == Phase::Disconnected && View().end == End::Refused && !g_app->net && Normal());
+    CHECK(View().endText.find("Peer has an older") == 0);
+    g_cmd.leave = true; Frames(2); CHECK(Us() == Phase::Offline);
+
+    std::printf("the log of the last session is kept\n");
+    { const std::wstring log = NextToUs(L"PegglePvP.log"), last = NextToUs(L"PegglePvP.old.log");
+      const auto has = [](const std::wstring& path, const char* text) {
+          std::FILE* file = _wfsopen(path.c_str(), L"r", _SH_DENYNO); char line[200] = "";
+          const bool found = file && std::fgets(line, sizeof line, file) && std::strstr(line, text);
+          if (file) std::fclose(file);
+          return found; };
+      if (g_log) std::fclose(g_log);
+      DeleteFileW(log.c_str()); DeleteFileW(last.c_str());
+      for (const char* text : {"first", "second", "third"}) { OpenLog(); CHECK(g_log); std::fputs(text, g_log); std::fclose(g_log); }
+      CHECK(has(log, "third") && has(last, "second"));
+      g_log = nullptr; DeleteFileW(log.c_str()); DeleteFileW(last.c_str()); }
 
     std::printf("connection lost in the lobby and while loading\n");
     Setup(); g_state = NetState::Closed; Frames(500); CHECK(Normal() && Us() == Phase::Offline && f.leaveCalls == 0);
@@ -463,7 +614,11 @@ int main() {
     std::printf("our level does not open, or never gets ready\n");
     Setup(); f.startOk = false; g_cmd.start = true; Frames(700);
     CHECK(Us() == Phase::Lobby && Them() == Phase::Lobby && Normal() && f.leaveCalls == 0);
+    CHECK(ui::g_notices.find("Try another one") != std::string::npos);
     f.startOk = true; Go();
+    Setup(); f.startOk = f.player = false; ui::g_notices.clear(); g_cmd.start = true; Frames(700);
+    CHECK(ui::g_notices.find("Create a player name in Peggle first") != std::string::npos && ui::g_notices.find("another") == std::string::npos);
+    CHECK(Us() == Phase::Lobby && Normal());
     Setup(); f.inLevel = true; f.startOk = false; g_cmd.start = true; Frames(700); // the player's own level is open
     CHECK(f.inLevel && Normal() && f.leaveCalls == 0);
     Setup(); f.loads = false; g_cmd.start = true; Frames(2100);
@@ -510,8 +665,18 @@ int main() {
     g_generated = "ACDEF"; g_cmd.newCode = true; Frames(1); CHECK(ui::g_shownCode == g_generated);
     g_generated.clear(); g_cmd.newCode = true; Frames(1); CHECK(ui::g_shownCode == "ACDEF");
 
+    std::printf("a tunnel is never open to everyone: hosting makes a code\n");
+    Setup(); g_generated = "K7PM4"; g_cmd.host = g_cmd.localOnly = true; ui::g_shownCode.clear(); Frames(1);
+    CHECK(g_netCode == "K7PM4" && g_netLocal && ui::g_shownCode == "K7PM4" && g_app->net);
+    Setup(); g_opened = 0; g_generated.clear(); g_cmd.host = g_cmd.localOnly = true; Frames(1); CHECK(g_opened == 0);
+    Setup(); g_generated = "K7PM4"; g_cmd.host = g_cmd.localOnly = true; g_cmd.code = "ACDEF"; Frames(1); CHECK(g_netCode == "ACDEF");
+    Setup(); g_cmd.host = true; Frames(1); CHECK(g_netCode.empty() && !g_netLocal && g_app->net);      // home network, or the bot
+    Setup(); g_cmd.join = g_cmd.localOnly = true; Frames(1); CHECK(g_netCode.empty() && g_app->net);    // the host decides
+
     TestCoop();
+    TestLevels();
     TestFlight();
+    TestHits();
     CHECK(f.unsafe == 0);
 
     std::printf("%s: %d checks, %d failed\n", g_failed ? "FAILED" : "PASSED", g_checks, g_failed);

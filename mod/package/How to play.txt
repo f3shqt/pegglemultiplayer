@@ -16,7 +16,7 @@ TO PLAY
    window says the mod is loaded. It then closes by itself.
 5. Click Multiplayer, where the Duel button used to be, or press F8.
 6. Click Address and type the address your friend sent, or copy it and press
-   Ctrl+V. An address like 0.tcp.example.com:12345 fills in the port too.
+   Ctrl+V. If it ends in numbers, like 0.tcp.example.com:12345, include them.
 7. Click Code and type the 5-character join code.
 8. Click Join. Your friend picks the level, and it opens by itself.
 

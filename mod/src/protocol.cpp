@@ -21,7 +21,6 @@ constexpr size_t kBoardHeader = 4 + 4 + 4 + 2;
 constexpr size_t kMaxFrame = 32 * 1024;   // type + body
 constexpr float kMaxCoord = 100000.0f;
 constexpr int kMaxCount = 65535;          // orange / balls
-constexpr int kMaxStage = 9999;           // stage / level
 constexpr uint32_t kMaxTally = 100000;    // shots / free balls in one level
 constexpr uint32_t kMaxFlightMs = 60 * 60 * 1000;
 constexpr float kFlightMargin = 50;       // how far outside the board a ball may be
@@ -134,13 +133,36 @@ bool ReadBoard(Reader& r, BoardState& b) {
 }
 
 bool ReadRules(Reader& r, Rules& rules) {
-    uint8_t mode, attacks;
-    if (!r.U8(mode) || !r.U8(attacks) || !r.U8(rules.bestOf) || !r.U8(rules.balls)) return false;
-    if (mode > uint8_t(Mode::Coop) || attacks > 1) return false;
+    uint8_t mode, attacks, order;
+    if (!r.U8(mode) || !r.U8(attacks) || !r.U8(rules.bestOf) || !r.U8(rules.balls) || !r.U8(order)) return false;
+    if (mode > uint8_t(Mode::Coop) || attacks > 1 || order > 1) return false;
     if (rules.bestOf != 1) return false;                    // longer matches do not exist yet
     if (rules.balls < 1 || rules.balls > kMaxBalls) return false;
     rules.mode = Mode(mode);
     rules.attacks = attacks != 0;
+    rules.inOrder = order != 0;
+    return true;
+}
+
+// A Deal, in Start, Next and Rematch.
+void WriteDeal(Writer& w, const Message& m) {
+    w.U32(Clamp(m.level.stage, kStages - 1));
+    w.U32(Clamp(m.level.level, kStageLevels - 1));
+    w.U32(m.level.seed);
+    w.U8(m.rules.mode == Mode::Coop ? 1 : 0);
+    w.U8(m.rules.attacks ? 1 : 0);
+    w.U8(1);                                // best of
+    w.U8(std::clamp<uint8_t>(m.rules.balls, 1, kMaxBalls));
+    w.U8(m.rules.inOrder ? 1 : 0);
+    w.U32(m.deal);
+    w.U8(m.fresh ? 1 : 0);
+}
+
+bool ReadDeal(Reader& r, Message& m) {
+    uint8_t fresh;
+    if (!r.Int(m.level.stage, kStages - 1) || !r.Int(m.level.level, kStageLevels - 1) || !r.U32(m.level.seed) ||
+        !ReadRules(r, m.rules) || !r.U32(m.deal) || !r.U8(fresh) || fresh > 1) return false;
+    m.fresh = fresh != 0;
     return true;
 }
 
@@ -174,6 +196,11 @@ void WriteFlight(Writer& w, const Flight& f) {
             w.U16(uint16_t(int16_t(std::lround(b.y * kFlightUnits))));
         }
     }
+    std::vector<uint16_t> hits;
+    for (uint16_t id : f.hits)
+        if (hits.size() < kMaxFlightHits && id < kMaxPegs) hits.push_back(id);
+    w.U8(uint8_t(hits.size()));
+    for (uint16_t id : hits) w.U16(id);
 }
 
 bool ReadFlight(Reader& r, Flight& f) {
@@ -194,6 +221,11 @@ bool ReadFlight(Reader& r, Flight& f) {
             if (!InFlightArea(b.x, b.y)) return false;
         }
     }
+    uint8_t hits;
+    if (!r.U8(hits) || hits > kMaxFlightHits || r.Left() != hits * 2u) return false;
+    f.hits.resize(hits);
+    for (uint16_t& id : f.hits)
+        if (!r.U16(id) || id >= kMaxPegs) return false;
     return true;
 }
 
@@ -210,8 +242,9 @@ bool ReadBody(Reader& r, Message& m) {
         return true;
     }
     case MsgType::Start:
-        return r.Int(m.level.stage, kMaxStage) && r.Int(m.level.level, kMaxStage) && r.U32(m.level.seed) &&
-               ReadRules(r, m.rules);
+    case MsgType::Next:
+    case MsgType::Rematch:
+        return ReadDeal(r, m);
     case MsgType::Board:
         return ReadBoard(r, m.board);
     case MsgType::Attack:
@@ -223,7 +256,6 @@ bool ReadBody(Reader& r, Message& m) {
     case MsgType::Ready:
     case MsgType::Finished:
     case MsgType::OutOfBalls:
-    case MsgType::Rematch:
     case MsgType::Bye:
     case MsgType::Ping:
     case MsgType::Pong:
@@ -249,13 +281,9 @@ std::vector<uint8_t> Encode(const Message& m) {
         break;
     }
     case MsgType::Start:
-        w.U32(Clamp(m.level.stage, kMaxStage));
-        w.U32(Clamp(m.level.level, kMaxStage));
-        w.U32(m.level.seed);
-        w.U8(m.rules.mode == Mode::Coop ? 1 : 0);
-        w.U8(m.rules.attacks ? 1 : 0);
-        w.U8(1);                            // best of
-        w.U8(std::clamp<uint8_t>(m.rules.balls, 1, kMaxBalls));
+    case MsgType::Next:
+    case MsgType::Rematch:
+        WriteDeal(w, m);
         break;
     case MsgType::Board:
         WriteBoard(w, m.board);
@@ -288,7 +316,7 @@ DecodeResult Decode(std::vector<uint8_t>& buf, Message& out) {
     const uint32_t len = uint32_t(buf[0]) | uint32_t(buf[1]) << 8 | uint32_t(buf[2]) << 16 | uint32_t(buf[3]) << 24;
     if (len < 1 || len > kMaxFrame) return DecodeResult::Bad;
     if (buf.size() < 5) return DecodeResult::NeedMore;
-    if (buf[4] < uint8_t(MsgType::Hello) || buf[4] > uint8_t(MsgType::Flight)) return DecodeResult::Bad;
+    if (buf[4] < uint8_t(MsgType::Hello) || buf[4] > uint8_t(MsgType::Next)) return DecodeResult::Bad;
     if (buf.size() - 4 < len) return DecodeResult::NeedMore;
 
     Message m;

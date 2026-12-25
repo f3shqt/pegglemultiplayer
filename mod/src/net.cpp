@@ -552,6 +552,10 @@ public:
             }
             if (off_ < tx_.size() && !writeBlocked_) continue;
             if (r == Read::More) continue;
+            if (tx_.empty()) {              // queued while the last piece was stuck: its wake-up is used up
+                std::lock_guard<std::mutex> l(ss_.mu);
+                if (!ss_.out.empty()) continue;
+            }
             Wait(ss_, ev_.Get(), std::min<DWORD>(kTickMs, std::max<DWORD>(ss_.opt.pingMs / 4, 1)));
             WSANETWORKEVENTS ne;
             WSAEnumNetworkEvents(s_.Get(), ev_.Get(), &ne);
@@ -822,7 +826,7 @@ int Connect(Session& ss, const ADDRINFOEXW& a, Socket& out) {
 const char* ConnectErrorText(int err) {
     switch (err) {
     case WSAECONNREFUSED: return "No match is being hosted at that address.";
-    case WSAETIMEDOUT: return "No answer. Check the address, and the host's firewall and port forwarding.";
+    case WSAETIMEDOUT: return "No answer. Ask the host whether ngrok is running, and for the current address.";
     case WSAENETUNREACH:
     case WSAEHOSTUNREACH:
     case WSAEADDRNOTAVAIL: return "That address can't be reached from this network.";
@@ -926,8 +930,9 @@ public:
         {
             std::lock_guard<std::mutex> l(ss_->mu);
             if (ss_->state != NetState::Connected) return;
-            // Newer positions follow at once. Never let them hold up the game messages.
-            if (m.type == MsgType::Flight && ss_->behind) return;
+            // Newer positions follow at once. Never let them hold up the game messages. A hit
+            // is told only once, so it always goes: at most one per peg and shot.
+            if (m.type == MsgType::Flight && m.flight.hits.empty() && ss_->behind) return;
             if (ss_->out.size() + f.size() > kMaxOutBytes) ss_->outOverflow = true;
             else ss_->out.insert(ss_->out.end(), f.begin(), f.end());
         }

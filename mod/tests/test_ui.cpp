@@ -79,6 +79,7 @@ bool MouseToScreen(int cx, int cy, int& x, int& y) {
     return g_mouseKnown;
 }
 bool FeverShowing() { return g_fever; }
+std::string LevelName(int stage, int level) { return stage == 5 ? "" : "Test Name " + std::to_string(stage * 5 + level); }
 bool TakeMenuClick() { return std::exchange(g_menuClick, false); }
 bool CanOpenDuel() { return g_mainMenu; }
 void OpenDuel() { ++g_duels; }
@@ -293,11 +294,11 @@ int main(int argc, char** argv) {
     Press(VK_RETURN); CHECK(ui::g.focus == ui::Code); Press(VK_TAB); CHECK(ui::g.focus == ui::Address);
     Press(VK_DELETE); Type("10.0/0 .5!"); CHECK(ui::g.address == "10.0/0.5"); // a slash is part of tcp://
     Press(VK_DELETE);
-    Type(std::string(100, 'x').c_str()); CHECK(ui::g.address.size() == 64);
+    Type(std::string(100, 'x').c_str()); CHECK(ui::g.address.size() == 70);
     Render(v, NetState::Idle);
     g_clip = "  192.168.1.20:4000\r\nrest"; CHECK(!Chr(0x16));
-    CHECK(ui::g.address == "192.168.1.20" && ui::g.port == "4000");
-    g_clip = "fe80::1"; Chr(0x16); CHECK(ui::g.address == "fe80::1" && ui::g.port == "4000");
+    CHECK(ui::g.address == "192.168.1.20:4000" && ui::g.port == std::to_string(kDefaultPort));
+    g_clip = "fe80::1"; Chr(0x16); CHECK(ui::g.address == "fe80::1" && ui::g.port == std::to_string(kDefaultPort));
     g_clip = " \r\n"; Chr(0x16); CHECK(ui::g.address == "fe80::1");
     Press(VK_TAB); CHECK(ui::g.focus == ui::Port);
     BYTE keys[256] = {}; keys[VK_SHIFT] = 0x80; SetKeyboardState(keys);
@@ -317,6 +318,8 @@ int main(int argc, char** argv) {
     Focus(ui::HostBtn); Down(VK_RETURN); Down(VK_RETURN, true); Up(VK_RETURN);
     c = ui::TakeCommands(); CHECK(c.host && !c.join);
 
+    CHECK(ui::State().tunnel);      // on until the player says otherwise
+    Render(v, NetState::Idle); CHECK(Shows(("Version " + std::to_string(kProtocolVersion)).c_str()) && Shows("To host: choose Host"));
     // Buttons follow the connection.
     Shot(out + "/menu_idle", v, NetState::Idle);
     { // The longest message fits in full, whatever the letters' width.
@@ -345,7 +348,7 @@ int main(int argc, char** argv) {
     CHECK(Shows("K7PM4") && ui::Enabled(ui::CopyBtn));
     CHECK(!Click(ui::CopyBtn)); CHECK(g_clip == "K7PM4");
     Focus(ui::HostBtn); Press(VK_RETURN); c = ui::TakeCommands();
-    CHECK(c.host && c.code == "K7PM4" && !c.localOnly);
+    CHECK(c.host && c.code == "K7PM4" && c.localOnly);
     for (const auto& n : ui::g.notices) CHECK(n.text.find("K7PM4") == std::string::npos); // notices are logged
 
     // New code: asked once, shown when it comes. A failure keeps the old one.
@@ -356,12 +359,16 @@ int main(int argc, char** argv) {
     ui::SetCode(made); Render(v, NetState::Idle); CHECK(Shows(made.c_str()) && ui::TakeCommands().code == made);
     ui::SetCode(""); CHECK(ui::TakeCommands().code == made);
 
-    // A tunnel needs a code; without a tunnel it is optional.
-    Focus(ui::TunnelBtn); Press(VK_RETURN); Render(v, NetState::Idle); CHECK(ui::g.tunnel);
-    Focus(ui::Code); Press(VK_DELETE); Type(" - "); Focus(ui::HostBtn); Press(VK_RETURN);
-    CHECK(!ui::TakeCommands().host && ui::g.focus == ui::NewCodeBtn);
-    ui::g.notices.erase(ui::g.notices.begin(), ui::g.notices.end() - 1);
-    Render(v, NetState::Idle); CHECK(Shows("needs a code first"));
+    // With a tunnel, no code asks main.cpp for one; half a code is still a mistake. Without a tunnel it is optional.
+    for (const bool on : {false, true}) {
+        CHECK(ui::g.tunnel != on);
+        Focus(ui::TunnelBtn); Press(VK_RETURN); Render(v, NetState::Idle);
+        CHECK(ui::g.tunnel == on && Shows(on ? "Host through ngrok: on (" : "Host through ngrok: off ("));
+        Focus(ui::Code); Press(VK_DELETE); Type(" - "); Focus(ui::HostBtn); Press(VK_RETURN);
+        c = ui::TakeCommands(); CHECK(c.host && c.localOnly == on && c.code.empty());
+        Focus(ui::Code); Type("k7p"); Focus(ui::HostBtn); Press(VK_RETURN);
+        CHECK(!ui::TakeCommands().host && ui::g.focus == ui::Code);
+    }
     ui::SetCode("K7PM4"); Focus(ui::HostBtn); Press(VK_RETURN);
     c = ui::TakeCommands(); CHECK(c.host && c.localOnly && c.code == "K7PM4");
     ui::g.notices.clear();
@@ -370,7 +377,7 @@ int main(int argc, char** argv) {
     // Waiting for the friend: what to send, and nothing to edit.
     { MatchView h; h.phase = Phase::Waiting; h.isHost = true;
       Shot(out + "/menu_waiting", h, NetState::Listening);
-      CHECK(Shows("Waiting for a player") && Shows("tunnel") && Shows("K7PM4") && Shows("27501"));
+      CHECK(Shows("Waiting for a player") && Shows("ngrok shows") && Shows("K7PM4") && Shows("ngrok tcp 27501"));
       CHECK(ui::g.focus == ui::CopyBtn && ui::g.rects[ui::Code].w == 0 && !ui::Enabled(ui::Code));
       g_clip.clear(); CHECK(!Click(ui::CopyBtn)); CHECK(g_clip == "K7PM4");
       { const std::string note = "Wrong codes tried so far: 21600. If that isn't your friend, cancel and host again with a new code.";
@@ -380,7 +387,7 @@ int main(int argc, char** argv) {
         CHECK(shown == note && Shows("K7PM4")); }
       Type("x"); CHECK(ui::g.code == "K7PM4");
       ui::g.tunnel = false; ui::g.code.clear(); ui::g.notices.clear();
-      Render(h, NetState::Listening); CHECK(Shows("your address") && Shows("no join code") && !Shows("tunnel") && !Shows("and this code"));
+      Render(h, NetState::Listening); CHECK(Shows("your address") && Shows("no join code") && !Shows("ngrok") && !Shows("and this code"));
       CHECK(ui::Enabled(ui::g.focus)); CHECK(!Click(ui::LeaveBtn)); CHECK(ui::TakeCommands().leave);
       h.phase = Phase::Offline; h.isHost = false;
       Shot(out + "/menu_connecting", h, NetState::Connecting); CHECK(Shows("Connecting to example.com") && Shows("Cancel"));
@@ -389,14 +396,21 @@ int main(int argc, char** argv) {
     }
 
     // A tunnel's address, pasted or typed, is split into its parts.
-    struct { const char *text, *address, *port; } addresses[] = {
-        {"tcp://0.tcp.ngrok.io:12345", "0.tcp.ngrok.io", "12345"}, {" tcp://4.tcp.eu.ngrok.io:9/ \r\n", "4.tcp.eu.ngrok.io", "9"},
-        {"0.tcp.ngrok.io:12346 code", "0.tcp.ngrok.io", "12346"}, {"tcp://example.com", "example.com", "12346"},
-        {"example.com:", "example.com", "12346"}, {"fe80::1", "fe80::1", "12346"}, {"tcp://", "", "12346"}, {"a:b", "a", ""}};
+    // The port in it is only for joining: ours stays what it was. port 0: Join refuses.
+    struct { const char *text, *address; int port; } addresses[] = {
+        {"tcp://0.tcp.ngrok.io:12345", "0.tcp.ngrok.io", 12345}, {" tcp://4.tcp.eu.ngrok.io:9/ \r\n", "4.tcp.eu.ngrok.io", 9},
+        {"0.tcp.ngrok.io:12346 code", "0.tcp.ngrok.io", 12346}, {"tcp://example.com", "example.com", 27501},
+        {"example.com:", "example.com", 27501}, {"fe80::1", "fe80::1", 27501}, {"tcp://", "", 0}, {"a:b", "a", 0},
+        {"a:0", "a", 0}, {"a:65536", "a", 0}, {"a:99999999999", "a", 0}, {":5", "", 0}};
     for (const auto& a : addresses) {
-        Focus(ui::Address); g_clip = a.text; Chr(0x16);
-        CHECK(ui::g.address == a.address && ui::g.port == a.port);
+        Focus(ui::Address); g_clip = a.text; Chr(0x16); Render(v, NetState::Idle);
+        CHECK(ui::g.port == "27501" && Shows(a.port != 27501 && std::strcmp(a.text, "tcp://") ? "Host port" : "Port"));
+        Focus(ui::JoinBtn); Press(VK_RETURN); c = ui::TakeCommands();
+        CHECK(c.join == (a.port != 0) && (!c.join || (c.address == a.address && c.port == a.port)));
+        CHECK(c.join || ui::g.focus == ui::Address);
+        Focus(ui::HostBtn); Press(VK_RETURN); c = ui::TakeCommands(); CHECK(c.host && c.port == 27501);
     }
+    g_clip = "tcp://0.tcp.eu.ngrok.io:12345"; Focus(ui::Address); Chr(0x16); Shot(out + "/menu_join", v, NetState::Idle);
     Focus(ui::Address); Press(VK_DELETE); Type("tcp://0.tcp.ngrok.io:12345"); Focus(ui::JoinBtn); Press(VK_RETURN);
     c = ui::TakeCommands(); CHECK(c.join && c.address == "0.tcp.ngrok.io" && c.port == 12345);
     ui::g.notices.clear();
@@ -598,6 +612,64 @@ int main(int argc, char** argv) {
       Render(v, NetState::Connected); CHECK(MiniAt() != 0);
     }
 
+    // Choosing the level: only as host, between games, by mouse and keyboard.
+    { ui::g.level = LevelRef(); ui::g.rules = Rules(); ui::TakeCommands(); ui::g.notices.clear();
+      MatchView h; h.phase = Phase::Waiting; h.isHost = true; h.myName = "Sam 1";
+      ui::OpenMenu(true); Render(h, NetState::Idle); CHECK(ui::g.rects[ui::StageNext].w == 0 && !ui::Enabled(ui::StageNext));
+      Render(h, NetState::Listening); CHECK(Shows("1-1  Test Name 0") && !Shows("levels after it"));
+      CHECK(!Click(ui::LevelNext)); CHECK(!Click(ui::StageNext)); CHECK(!Click(ui::OrderBtn));
+      ui::Commands p = ui::TakeCommands();
+      CHECK(p.pick && !p.start && p.level.stage == 1 && p.level.level == 1 && p.rules.inOrder && p.rules.balls == 10);
+      p = ui::TakeCommands(); CHECK(!p.pick && p.level.stage == 1 && p.level.level == 1 && p.rules.inOrder); // still told
+      Shot(out + "/menu_levels_waiting", h, NetState::Listening); CHECK(Shows("2-2  Test Name 6, then the levels after it"));
+      for (int n = 0; n < 6; ++n) { Focus(ui::LevelPrev); Press(VK_RETURN); }
+      p = ui::TakeCommands(); CHECK(p.level.stage == 0 && p.level.level == 0);
+      Press(VK_RETURN); p = ui::TakeCommands(); CHECK(p.level.stage == 10 && p.level.level == 4);    // around the end
+      Focus(ui::StageNext); Press(VK_RETURN); p = ui::TakeCommands(); CHECK(p.level.stage == 0 && p.level.level == 4);
+      for (int n = 0; n < 5; ++n) Press(VK_RETURN);
+      Render(h, NetState::Listening); CHECK(ColorOf("6-5, then the levels after it") == ui::kValue); // no name known
+      h.phase = Phase::Lobby; h.theirName = "Alex"; Render(h, NetState::Connected);
+      Shot(out + "/menu_levels", h, NetState::Connected); CHECK(Shows("Choose a level, then Start"));
+      Focus(ui::StartBtn); Press(VK_RETURN); p = ui::TakeCommands();
+      CHECK(p.start && p.haveRules && p.level.stage == 5 && p.level.level == 4 && p.rules.inOrder);
+
+      // The match's own next level takes the place of the choice, but not of a click it has not heard of.
+      h.phase = Phase::Won; h.rules.inOrder = true; h.run.level.stage = 5; h.run.level.level = 4; h.run.planned = true;
+      h.run.next.id = 7; h.run.next.fresh = false; h.run.next.level.stage = 6; h.run.next.rules = h.rules; h.run.usual = h.run.next;
+      h.run.myWins = 12; h.run.theirWins = 3;
+      Render(h, NetState::Connected);
+      CHECK(ui::TakeCommands().level.stage == 6 && Shows("Next level") && Shows("Games won: 12 - 3") && Shows("Next: 7-1  Test Name 30"));
+      ui::g.resultSince -= 5000; Shot(out + "/won_order", h, NetState::Connected);
+      MatchView j = h; j.isHost = false; j.myName = "Alex"; j.theirName = "Sam 1"; std::swap(j.run.myWins, j.run.theirWins);
+      Render(j, NetState::Connected); CHECK(Shows("Games won: 12 - 3") && !Shows("Levels") && !ui::Enabled(ui::LevelsBtn)); // the same numbers for both
+      j.run.theyAgreed = true; Render(j, NetState::Connected); CHECK(Shows("Sam 1 is ready") && ui::Enabled(ui::RematchBtn));
+      j.run.iAgreed = true; Render(j, NetState::Connected); CHECK(Shows("Waiting for Sam 1") && !ui::Enabled(ui::RematchBtn));
+      ui::OpenMenu(true); Render(j, NetState::Connected);
+      CHECK(Shows("Next: 7-1") && ui::g.rects[ui::LevelNext].w == 0 && Shows("Waiting for Sam 1")); ui::OpenMenu(false);
+      Render(h, NetState::Connected); ui::g.resultSince -= 5000;
+      CHECK(!Click(ui::LevelsBtn)); CHECK(ui::g.open); Render(h, NetState::Connected);
+      Shot(out + "/menu_levels_after", h, NetState::Connected); CHECK(!Click(ui::StageNext));
+      h.run.next.id = 8; h.run.next.level.level = 3; Render(h, NetState::Connected);
+      p = ui::TakeCommands(); CHECK(p.pick && p.level.stage == 7 && p.level.level == 0);
+      Press(VK_F8); CHECK(!ui::g.open);
+      h.run.next.level = LevelRef(); h.run.over = h.run.next.fresh = true; h.run.next.id = h.run.usual.id = 9;
+      Render(h, NetState::Connected); Shot(out + "/won_last", h, NetState::Connected);
+      CHECK(Shows("Final score: 12 - 3") && Shows("All levels done! Again from 1-1"));
+      h.run.next.id = 10; h.run.next.level.stage = 3; h.run.next.rules.mode = Mode::Coop;
+      Render(h, NetState::Connected); CHECK(Shows("Next: 4-1  Test Name 15, co-op") && !Shows("All levels done"));
+      h.rules.mode = Mode::Coop; h.run.over = false; h.phase = Phase::Lost; h.run.next.level = h.run.level; h.run.next.fresh = false;
+      Render(h, NetState::Connected); Shot(out + "/coop_retry", h, NetState::Connected);
+      CHECK(Shows("Try again") && Shows("Again: 6-5") && !Shows("Games won") && Shows("Team score"));
+      h.linkLost = true; Render(h, NetState::Closed); CHECK(!Shows("Again: ") && !ui::Enabled(ui::LevelsBtn) && !ui::Enabled(ui::RematchBtn));
+      h.phase = Phase::Lobby; h.linkLost = false; h.isHost = false; ui::OpenMenu(true); Render(h, NetState::Connected);
+      Shot(out + "/menu_levels_joiner", h, NetState::Connected); CHECK(Shows("Next: 6-5") && Shows("Co-op: you share"));
+      h.run.planned = false; Render(h, NetState::Connected); CHECK(!Shows("Next: "));
+      ui::OpenMenu(false); ui::TakeCommands(); ui::SetLevel({2, 3, 0}, true); p = ui::TakeCommands();
+      CHECK(p.level.stage == 2 && p.level.level == 3 && p.rules.inOrder && !p.pick);
+      ui::SetLevel(LevelRef(), false); ui::g.rules = Rules(); ui::g.notices.clear();
+      Render(v, NetState::Connected);
+    }
+
     // Leaving a match asks first.
     Press(VK_F8); Render(v, NetState::Connected); Shot(out + "/menu_playing", v, NetState::Connected);
     Focus(ui::LeaveBtn); Press(VK_RETURN); CHECK(ui::g.asking && !ui::TakeCommands().leave);
@@ -651,7 +723,7 @@ int main(int argc, char** argv) {
     Shot(out + "/lost", v, NetState::Connected);
     v.mine.ballsLeft = -1; Render(v, NetState::Connected); CHECK(Shows("left the level"));
     v.mine.ballsLeft = 3; v.theirs.ballsLeft = -1; Render(v, NetState::Connected);
-    CHECK(Shows("left the level") && !Shows("-1")); v.theirs.ballsLeft = 7;
+    CHECK(Shows("left the level") && !Shows(" -1")); v.theirs.ballsLeft = 7;
     Render(v, NetState::Closed); CHECK(!ui::Enabled(ui::RematchBtn) && ui::Enabled(ui::LeaveBtn));
     MatchView tie = v; tie.phase = Phase::Lost; tie.isHost = false; tie.theirs.orangeLeft = 0; tie.mine.orangeLeft = 0;
     tie.mine.score = 64220; tie.theirs.score = 1133620;
@@ -659,8 +731,23 @@ int main(int argc, char** argv) {
     tie.myName = tie.theirName = std::string(24, 'W'); Render(tie, NetState::Connected); CHECK(Shows("(you)"));
     v.phase = Phase::Draw; Shot(out + "/draw", v, NetState::Connected); CHECK(Shows("Draw"));
     Press(VK_F8); CHECK(ui::g.focus == ui::RematchBtn); Press(VK_RETURN); CHECK(ui::TakeCommands().rematch);
-    v.phase = Phase::Disconnected; Render(v, NetState::Closed); CHECK(Shows("Disconnected"));
+    for (const bool said : {true, false}) { // the other player is gone, but the result stays
+        v.phase = Phase::Won; v.linkLost = true; v.end = said ? End::Left : End::Dropped; v.endText = said ? "Alex left" : "";
+        Shot(out + "/won_left", v, NetState::Idle);
+        CHECK(Shows("You win!") && Shows(said ? "Alex left" : "Connection lost") && !Shows("Again:") && !ui::Enabled(ui::RematchBtn) && ui::Enabled(ui::LeaveBtn));
+        v.linkLost = false; v.end = End::Dropped; v.endText.clear();
+    }
+    v.phase = Phase::Disconnected; Render(v, NetState::Closed); CHECK(Shows("Disconnected") && Shows("connection to Alex was lost"));
     Shot(out + "/disconnected", v, NetState::Closed);
+    for (const bool open : {false, true}) {
+        ui::OpenMenu(open);
+        v.end = End::Left; v.endText = "Alex left"; Render(v, NetState::Idle);
+        CHECK(Shows("Alex left") && Shows("OK") && !Shows("Disconnected") && !Shows("lost"));
+        v.end = End::Refused; v.endText = "Your multiplayer mod is older (version 4, not 5). Get the one " + std::string(24, 'W') + " has.";
+        Shot(out + (open ? "/version_menu" : "/version"), v, NetState::Idle); CHECK(Shows("Your multiplayer mod is older") && Shows("has.") && Shows("OK"));
+        v.end = End::Dropped; v.endText.clear();
+    }
+    ui::OpenMenu(false); Render(v, NetState::Closed);
     ui::g.resultSince -= 5000; CHECK(!Click(ui::LeaveBtn)); CHECK(ui::TakeCommands().leave);
 
     // The game recreates its window (full screen switch): the menu follows it.

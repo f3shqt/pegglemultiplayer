@@ -101,6 +101,18 @@ static void TestLinks() {
     Simulate("drawn at 20 fps", 80, 25, 0, 0, 0, 50, 0, 0.37);
 }
 
+static void TestTaken() {
+    TakenPegs t;
+    const auto hits = [](uint32_t shot, std::vector<uint16_t> ids) { Flight f; f.shot = shot; f.hits = std::move(ids); return f; };
+    t.Add(hits(0, {1}), 90); t.Add(hits(1, {1}), 90); CHECK(t.Pegs().empty());          // no shot is running
+    t.Follow(3);
+    t.Add(hits(3, {5, 5, 6}), 90); t.Add(hits(3, {6, 90, 91, 65535}), 90); t.Add(hits(2, {7}), 90); t.Add(hits(4, {8}), 90);
+    CHECK(t.Pegs() == std::vector<uint16_t>({5, 6}) && t.Has(5) && !t.Has(7));
+    t.Follow(3); CHECK(t.Pegs().size() == 2);
+    t.Follow(4); CHECK(t.Pegs().empty());
+    t.Add(hits(4, {8}), 90); t.Follow(0); t.Add(hits(4, {9}), 90); CHECK(t.Pegs().empty());
+}
+
 static void TestHostileFlood() {
     PartnerBall b;
     std::mt19937 rng(1);
@@ -186,7 +198,7 @@ static void TestBotBall() {
 }
 
 int main() {
-    std::puts("smoothing"); TestBasics(); TestLinks(); TestHostileFlood();
+    std::puts("smoothing"); TestBasics(); TestLinks(); TestTaken(); TestHostileFlood();
     std::puts("the bot's ball"); TestBotBall();
     std::printf("%s: %d checks, %d failed\n", g_failed ? "FAILED" : "PASSED", g_checks, g_failed);
     return g_failed ? 1 : 0;

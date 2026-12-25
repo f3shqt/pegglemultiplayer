@@ -45,11 +45,12 @@ constexpr int kNoticeX = 98, kNoticeOtherX = 476, kNoticeY = 54;
 constexpr int kNoticeWide = 600, kNoticeLow = 564; // outside a match
 
 constexpr int kMenuW = 520, kMenuX = (kScreenW - kMenuW) / 2, kMenuMid = 332; // its height depends on what it shows
-constexpr int kResultW = 440, kResultH = 222, kResultX = (kScreenW - kResultW) / 2, kResultY = 190;
+constexpr int kResultW = 456, kResultH = 222, kResultLineH = 20, kResultX = (kScreenW - kResultW) / 2, kResultY = 190;
 constexpr int kAskW = 360, kAskH = 172, kAskX = (kScreenW - kAskW) / 2, kAskY = 270;
 constexpr int kLineH = 18, kSmallLineH = 15;
 constexpr int kPad = 35; // from a dialog's edge to its contents, as in the game
 constexpr int kButtonH = 34, kToggleH = 27, kFieldH = 24; // both button heights are fixed by the art
+constexpr int kPickerH = 2 * (kToggleH + 4) + 22, kLevelLineH = 18; // what the menu grows by while connected
 
 constexpr size_t kShownNotices = 2, kMaxNotices = 6;
 constexpr ULONGLONG kNoticeMs = 3000, kNoticeBusyMs = 1500, kFadeInMs = 120, kFadeOutMs = 250;
@@ -57,7 +58,7 @@ constexpr ULONGLONG kPopMs = 240, kPressMs = 120;
 constexpr ULONGLONG kSettleMs = 700, kOpenMs = 400; // a click meant for a shot must not press a new button
 constexpr ULONGLONG kMaxFeverMs = 40000;
 
-constexpr size_t kMaxName = 24, kMaxAddress = 64, kMaxPort = 5, kMaxCode = 20;
+constexpr size_t kMaxName = 24, kMaxAddress = 70, kMaxPort = 5, kMaxCode = 20;
 
 constexpr uint32_t kWhite = 0xFFFFFFFF, kDim = 0xFFB4C8F0, kOff = 0xFF8C96AA;
 constexpr uint32_t kValue = 0xFF74E2FF, kTitle = 0xFF63F7FF;
@@ -69,8 +70,9 @@ constexpr uint32_t kMiniBlue = 0xFF5C9CFF, kMiniOrange = 0xFFFF8A2A, kMiniGreen 
 
 // ---------------------------------------------------------------- state
 // The text fields come first, up to Port. Tab follows this order.
-enum Item { Name, Code, Address, Port, NewCodeBtn, CopyBtn, TunnelBtn, VersusBtn, CoopBtn, AttacksBtn, HostBtn, JoinBtn, StartBtn, RematchBtn, LeaveBtn,
-            KeepBtn, ForfeitBtn, DuelBtn, ItemCount, None = -1 };
+enum Item { Name, Code, Address, Port, NewCodeBtn, CopyBtn, TunnelBtn, VersusBtn, CoopBtn, AttacksBtn,
+            OneBtn, OrderBtn, StagePrev, StageNext, LevelPrev, LevelNext, HostBtn, JoinBtn, StartBtn, RematchBtn, LeaveBtn,
+            LevelsBtn, KeepBtn, ForfeitBtn, DuelBtn, ItemCount, None = -1 };
 enum class Board { Auto, Always, Off }; // F9
 
 struct Rect {
@@ -87,10 +89,14 @@ struct State {
     Board board = Board::Auto;
     bool toldAboutF9 = false;
     int focus = Address;
-    std::string name = "Player", address, port = std::to_string(kDefaultPort);
+    std::string name = "Player";
+    std::string address;        // to join; may end in a port, which then counts instead of `port`
+    std::string port = std::to_string(kDefaultPort); // to host, and for an address without one
     std::string code;           // as typed; FormatJoinCode tells if it is complete. Never log it
-    bool tunnel = false;        // host for a tunnel program on this PC
+    bool tunnel = true;         // host for a tunnel program on this PC. Hosting then always has a code
     Rules rules;                // what Start will use when we host
+    LevelRef level;             // the same
+    Deal next;                  // the match's own idea of it when we last looked
     Commands cmd;
     std::vector<TimedNotice> notices;
 
@@ -98,6 +104,7 @@ struct State {
     Phase phase = Phase::Offline;
     bool isHost = false;
     bool coop = false;          // the current or last level was co-op
+    bool agreed = false;        // to go on with the next level
     NetState net = NetState::Idle;
     ULONGLONG phaseSince = 0, resultSince = 0;
     ULONGLONG quietUntil = 0;   // the second half of a double click must not press anything
@@ -193,9 +200,11 @@ bool IsResult(Phase p) { return p == Phase::Won || p == Phase::Lost || p == Phas
 bool InMatch(Phase p) { return p == Phase::Loading || p == Phase::Playing; }
 bool HasBadges(Phase p) { return InMatch(p) || IsResult(p); }
 
-bool CanPickRules() {
-    return !Online() || (g.isHost && (g.phase == Phase::Waiting || g.phase == Phase::Lobby));
+// Between games. The level is only shown once we host: a player who joins has no use for it.
+bool CanPickLevel() {
+    return Online() && g.isHost && (g.phase == Phase::Waiting || g.phase == Phase::Lobby || IsResult(g.phase));
 }
+bool CanPickRules() { return !Online() || CanPickLevel(); }
 
 bool Enabled(int item) {
     if (g.asking) return item == KeepBtn || item == ForfeitBtn;
@@ -205,9 +214,11 @@ bool Enabled(int item) {
     case DuelBtn: return !Online() && !HasBadges(g.phase) && game::CanOpenDuel();
     case VersusBtn: case CoopBtn: return CanPickRules();
     case AttacksBtn: return CanPickRules() && g.rules.mode == Mode::Versus;
+    case OneBtn: case OrderBtn: case StagePrev: case StageNext: case LevelPrev: case LevelNext: return CanPickLevel();
+    case LevelsBtn:  return !g.open && CanPickLevel() && IsResult(g.phase);
     case HostBtn: case JoinBtn: return !Online();
     case StartBtn:   return g.isHost && g.net == NetState::Connected && g.phase == Phase::Lobby;
-    case RematchBtn: return g.net == NetState::Connected && IsResult(g.phase);
+    case RematchBtn: return g.net == NetState::Connected && IsResult(g.phase) && !g.agreed;
     case LeaveBtn:   return Online() || HasBadges(g.phase) || g.phase == Phase::Disconnected;
     case KeepBtn: case ForfeitBtn: case None: return false;
     default:         return true;
@@ -225,9 +236,21 @@ void FixFocus() {
     if (!Enabled(Name)) MoveFocus(1);
 }
 
-int PortValue() {
-    const int p = g.port.empty() ? 0 : std::atoi(g.port.c_str());
+int PortValue(const std::string& s) {
+    if (s.empty() || s.size() > kMaxPort || s.find_first_not_of("0123456789") != std::string::npos) return 0;
+    const int p = std::atoi(s.c_str());
     return p >= 1 && p <= 65535 ? p : 0;
+}
+
+// Where the port in the address begins. More than one colon is an IPv6 address.
+size_t AddressColon() {
+    const size_t colon = g.address.find(':');
+    return colon != std::string::npos && colon == g.address.rfind(':') && colon + 1 < g.address.size() ? colon : std::string::npos;
+}
+
+int JoinPort() {
+    const size_t colon = AddressColon();
+    return PortValue(colon == std::string::npos ? g.port : g.address.substr(colon + 1));
 }
 
 void OpenMenu(bool open) {
@@ -242,19 +265,15 @@ void OpenMenu(bool open) {
 
 void TypeInto(int item, const std::string& text);
 
-// Takes "host", "host:port" and full addresses such as tcp://0.tcp.ngrok.io:12345.
+// Takes "host", "host:port" and full addresses such as tcp://0.tcp.ngrok.io:12345. The port
+// stays in the address: it is the host's, and has nothing to do with the port we host on.
 void SetAddress(std::string s) {
     s.erase(0, s.find_first_not_of(" \t\r\n"));
     s.resize(std::min(s.size(), s.find_first_of(" \t\r\n")));
     const size_t scheme = s.find("://");
     if (scheme != std::string::npos) s.erase(0, scheme + 3);
     s.resize(std::min(s.size(), s.find('/')));
-    const size_t colon = s.find(':');
-    if (colon != std::string::npos && colon == s.rfind(':')) { // more than one: IPv6
-        const std::string port = s.substr(colon + 1);
-        if (!port.empty()) { g.port.clear(); TypeInto(Port, port); }
-        s.resize(colon);
-    }
+    if (!s.empty() && s.find(':') == s.size() - 1) s.pop_back();
     g.address.clear();
     TypeInto(Address, s);
 }
@@ -263,12 +282,13 @@ void SetAddress(std::string s) {
 bool ReadyTo(int item) {
     const auto stop = [](const char* why, int where) { Notice(why); g.focus = where; return false; };
     if (item == JoinBtn) SetAddress(g.address);
-    if (!PortValue()) return stop("Port must be 1 to 65535", Port);
-    if (item == JoinBtn && g.address.empty()) return stop("Enter the host's address first", Address);
+    if (item == JoinBtn && (g.address.empty() || g.address[0] == ':')) return stop("Enter the host's address first", Address);
+    const bool inAddress = item == JoinBtn && AddressColon() != std::string::npos;
+    if (!(item == JoinBtn ? JoinPort() : PortValue(g.port)))
+        return stop(inAddress ? "The port after the address must be 1 to 65535" : "Port must be 1 to 65535", inAddress ? Address : Port);
     if (!FormatJoinCode(g.code).empty()) return true;
     if (g.code.find_first_not_of(" -") != std::string::npos) return stop("A join code has exactly 5 letters and digits", Code);
-    if (item == HostBtn && g.tunnel) return stop("A tunnel needs a code first: choose New code", NewCodeBtn);
-    return true;
+    return true;                // no code: with a tunnel, hosting makes one
 }
 
 bool ReadClipboard(std::string& out) {
@@ -304,6 +324,14 @@ bool WriteClipboard(const std::string& s) {
 #define PVP_UI_WRITE_CLIPBOARD WriteClipboard
 #endif
 
+// Goes through all levels, and from the last to the first.
+void StepLevel(int step) {
+    const int all = kStages * kStageLevels;
+    const int n = (g.level.stage * kStageLevels + g.level.level + step + all) % all;
+    g.level.stage = n / kStageLevels;
+    g.level.level = n % kStageLevels;
+}
+
 void Activate(int item) {
     if (!Enabled(item)) return;
     if (item <= Port) { g.focus = item; MoveFocus(1); return; }
@@ -313,9 +341,13 @@ void Activate(int item) {
     case NewCodeBtn: g.cmd.newCode = true; break;
     case CopyBtn:    Notice(PVP_UI_WRITE_CLIPBOARD(FormatJoinCode(g.code)) ? "Code copied" : "Could not copy the code"); break;
     case TunnelBtn:  g.tunnel = !g.tunnel; break;
-    case VersusBtn:  g.rules.mode = Mode::Versus; break;
-    case CoopBtn:    g.rules.mode = Mode::Coop; break;
-    case AttacksBtn: g.rules.attacks = !g.rules.attacks; break;
+    case VersusBtn:  g.rules.mode = Mode::Versus; g.cmd.pick = true; break;
+    case CoopBtn:    g.rules.mode = Mode::Coop; g.cmd.pick = true; break;
+    case AttacksBtn: g.rules.attacks = !g.rules.attacks; g.cmd.pick = true; break;
+    case OneBtn: case OrderBtn: g.rules.inOrder = item == OrderBtn; g.cmd.pick = true; break;
+    case StagePrev: case StageNext: StepLevel(item == StagePrev ? -kStageLevels : kStageLevels); g.cmd.pick = true; break;
+    case LevelPrev: case LevelNext: StepLevel(item == LevelPrev ? -1 : 1); g.cmd.pick = true; break;
+    case LevelsBtn:  OpenMenu(true); g.focus = LevelNext; break;
     case HostBtn: case JoinBtn:
         if (!ReadyTo(item)) return;
         // One connection request at a time; the last press wins.
@@ -325,8 +357,6 @@ void Activate(int item) {
         break;
     case StartBtn:
         g.cmd.start = g.cmd.haveRules = true;
-        g.cmd.rules = g.rules;
-        g.cmd.rules.balls = g.rules.mode == Mode::Coop ? kCoopBalls : Rules().balls;
         OpenMenu(false);
         break;
     case RematchBtn: g.cmd.rematch = true; OpenMenu(false); break;
@@ -823,6 +853,29 @@ void DrawNotices(void* gr, const MatchView& v, bool miniOnLeft) {
     }
 }
 
+// ---------------------------------------------------------------- drawing: levels
+std::string LevelText(const LevelRef& l) {
+    const std::string name = game::LevelName(l.stage, l.level);
+    return std::to_string(l.stage + 1) + "-" + std::to_string(l.level + 1) + (name.empty() ? "" : "  " + name);
+}
+
+std::string DealText(const Deal& d) {
+    return LevelText(d.level) + (d.rules.inOrder ? ", then the levels after it" : "");
+}
+
+// The button that both players press to go on.
+const char* NextLabel(const MatchView& v) {
+    const LevelRef &next = v.run.next.level, &now = v.run.level;
+    if (v.run.iAgreed) return "Waiting";
+    if (next.stage != now.stage || next.level != now.level) return v.run.next.fresh ? "Play" : "Next level";
+    return !IsCoop(v) ? "Rematch" : v.phase == Phase::Lost ? "Try again" : "Play again";
+}
+
+std::string AgreedText(const MatchView& v) {
+    if (v.linkLost) return v.endText.empty() ? "Connection lost" : v.endText;
+    return v.run.iAgreed ? "Waiting for " + TheirName(v) : v.run.theyAgreed ? TheirName(v) + " is ready" : "";
+}
+
 // ---------------------------------------------------------------- drawing: panels
 // Two players side by side: player 1 always left, player 2 always right.
 void DrawPlayer(void* gr, int x, int y, int w, int h, const std::string& name, bool me, uint32_t color) {
@@ -853,16 +906,24 @@ void DrawResult(void* gr, const MatchView& v) {
     case Phase::Won:          title = "You win!"; color = 0xFFB8FF6C; break;
     case Phase::Lost:         title = "You lose"; color = kRed; break;
     case Phase::Draw:         title = "Draw"; color = kValue; break;
-    case Phase::Disconnected: title = "Disconnected"; color = kRed; break;
+    case Phase::Disconnected:
+        title = v.end == End::Left ? "Player left" : v.end == End::Refused ? "Cannot play" : "Disconnected";
+        color = v.end == End::Left ? kValue : kRed;
+        break;
     default: return;
     }
     const bool coop = IsCoop(v) && v.phase != Phase::Disconnected;
     if (coop) title = v.phase == Phase::Won ? "Board cleared!" : "Out of balls";
     const int x = kResultX + kPad, w = kResultW - 2 * kPad, half = (w - 8) / 2;
-    DrawDialog(gr, kResultX, kResultY, kResultW, kResultH, title, color);
+    const bool goOn = v.phase != Phase::Disconnected && !v.linkLost && g.net == NetState::Connected;
+    const bool games = !coop && v.phase != Phase::Disconnected && v.rules.inOrder;
+    DrawDialog(gr, kResultX, kResultY, kResultW, kResultH + kResultLineH * (goOn + games + coop), title, color);
     int y = kResultY + 60;
     if (v.phase == Phase::Disconnected) {
-        Centered(gr, x, y + 22, w, TheirName(v) + " is no longer connected", kWhite);
+        const std::string why = v.endText.empty() ? "The connection to " + TheirName(v) + " was lost" : v.endText;
+        const std::vector<std::string> lines = Wrap(why, w, 3);
+        int ly = y + 32 - 10 * static_cast<int>(lines.size());
+        for (const std::string& line : lines) { Centered(gr, x, ly, w, line, kWhite); ly += kLineH; }
         DrawButton(gr, LeaveBtn, "OK", x + (w - half) / 2, y + 74, half);
         return;
     }
@@ -890,16 +951,35 @@ void DrawResult(void* gr, const MatchView& v) {
         if (b.ballsLeft >= 0) Centered(gr, cx, y + 49, half - 12, "score " + WithCommas(b.score), scoreColor);
     }
     y += 78;
-    DrawButton(gr, RematchBtn, "Rematch", x, y, half);
-    DrawButton(gr, LeaveBtn, "Leave", x + half + 8, y, half);
     if (coop) {
         const long long team = static_cast<long long>(v.mine.score) + v.theirs.score;
         std::string sum = "Team score " + WithCommas(static_cast<int>(std::min(team, 2000000000LL)));
         if (v.phase != Phase::Won) sum = std::to_string(std::max(0, v.mine.orangeLeft)) + " orange left.  " + sum;
-        Centered(gr, x, y + 36, w, sum, kValue);
-    } else {
-        Centered(gr, x, y + 37, w, "Click, or press F8 for the menu", kDim, TextSize::Small);
+        Centered(gr, x, y - 3, w, sum, kValue); y += kResultLineH;
     }
+    if (games) {    // player 1's number on the left, like their name above
+        const int one = v.isHost ? v.run.myWins : v.run.theirWins, two = v.isHost ? v.run.theirWins : v.run.myWins;
+        Centered(gr, x, y - 3, w, (v.run.over ? "Final score: " : "Games won: ") + std::to_string(one) + " - " + std::to_string(two), kValue);
+        y += kResultLineH;
+    }
+    if (goOn) {
+        const Deal& next = v.run.next;
+        const bool same = next.level.stage == v.run.level.stage && next.level.level == v.run.level.level;
+        const char* before = v.run.over && next.id == v.run.usual.id ? "All levels done! Again from " : same ? "Again: " : "Next: ";
+        const char* mode = next.rules.mode == v.rules.mode ? "" : next.rules.mode == Mode::Coop ? ", co-op" : ", 1v1";
+        Centered(gr, x, y - 3, w, before + LevelText(next.level) + mode, kWhite); y += kResultLineH;
+    }
+    if (Enabled(LevelsBtn)) {       // only the host can choose
+        const int rest = 114, wide = w - 2 * rest - 16; // no less, or the art does not fit
+        DrawButton(gr, RematchBtn, NextLabel(v), x, y, wide);
+        DrawButton(gr, LevelsBtn, "Levels", x + wide + 8, y, rest);
+        DrawButton(gr, LeaveBtn, "Leave", x + wide + rest + 16, y, rest);
+    } else {
+        DrawButton(gr, RematchBtn, NextLabel(v), x, y, half);
+        DrawButton(gr, LeaveBtn, "Leave", x + half + 8, y, half);
+    }
+    const std::string agreed = AgreedText(v);
+    Centered(gr, x, y + 37, w, agreed.empty() ? "Click, or press F8 for the menu" : agreed, agreed.empty() ? kDim : kWhite, TextSize::Small);
 }
 
 void DrawAsk(void* gr) {
@@ -920,7 +1000,7 @@ void DrawWaiting(void* gr, int x, int y, int w, int h, const std::string& note) 
     const std::string code = FormatJoinCode(g.code);
     Plate(gr, x, y, w, h, kScreen);
     Centered(gr, x + 14, y + 8, w - 28, "Waiting for a player", kValue);
-    std::string send = g.tunnel ? "Send your friend the address and port that your tunnel shows"
+    std::string send = g.tunnel ? "Send your friend the address that ngrok shows"
                                 : "Send your friend your address and port " + g.port;
     DrawLines(gr, x + 14, y + 32, w - 28, 2, send + (code.empty() ? "." : ", and this code:"), kWhite, TextSize::Small);
     if (code.empty()) {
@@ -930,7 +1010,7 @@ void DrawWaiting(void* gr, int x, int y, int w, int h, const std::string& note) 
         DrawToggle(gr, CopyBtn, "Copy", x + w - 106, y + 70, 90, false);
     }
     if (!note.empty()) DrawLines(gr, x + 14, y + 110, w - 28, 2, note, kRed, TextSize::Small); // many wrong codes
-    else if (g.tunnel) DrawLines(gr, x + 14, y + 110, w - 28, 2, "The tunnel must lead to port " + g.port + " on this PC, for example: ngrok tcp " + g.port,
+    else if (g.tunnel) DrawLines(gr, x + 14, y + 110, w - 28, 2, "Leave ngrok running. Start it with: ngrok tcp " + g.port,
                             kDim, TextSize::Small);
 }
 
@@ -946,12 +1026,30 @@ void DrawStatus(void* gr, int x, int y, int w, int h, const std::string& text, u
     DrawLines(gr, x + 16, y + (h - lines * step) / 2, w - 30, most, text, color, size);
 }
 
+void DrawPicker(void* gr, int x, int y, int w) {
+    const int half = (w - 8) / 2, step = 80;    // the art is not made for narrower buttons
+    DrawToggle(gr, OneBtn, "One level", x, y, half, !g.rules.inOrder);
+    DrawToggle(gr, OrderBtn, "In order", x + half + 8, y, half, g.rules.inOrder); y += kToggleH + 4;
+    const auto stepper = [&](int left, int prev, const char* less, int next, const char* more, int n) {
+        DrawToggle(gr, prev, less, left, y, step, false);
+        Centered(gr, left + step, y + 5, half - 2 * step, std::to_string(n), kWhite);
+        DrawToggle(gr, next, more, left + half - step, y, step, false);
+    };
+    stepper(x, StagePrev, "< Stage", StageNext, "Stage >", g.level.stage + 1);
+    stepper(x + half + 8, LevelPrev, "< Level", LevelNext, "Level >", g.level.level + 1); y += kToggleH + 4;
+    Deal d;
+    d.level = g.level;
+    d.rules = g.rules;
+    Centered(gr, x, y, w, DealText(d), kValue);
+}
+
 // Only what is useful now: how to connect, then whom we wait for, then the match.
 void DrawMenu(void* gr, const MatchView& v, const std::string& netError) {
     const bool online = Online(), connected = g.net == NetState::Connected;
     const bool names = connected && !v.theirName.empty();
     const bool waiting = g.net == NetState::Listening;
-    const int menuH = !online ? 402 : waiting ? 326 : 262;
+    const bool pick = CanPickLevel(), tell = !pick && names; // choose the level, or see it
+    const int menuH = !online ? 402 : (waiting ? 326 : 262) + (pick ? kPickerH : tell ? kLevelLineH : 0);
     const int top = kMenuMid - menuH / 2;
     DrawDialog(gr, kMenuX, top, kMenuW, menuH, "Multiplayer", kTitle);
     const int x = kMenuX + kPad, w = kMenuW - 2 * kPad;
@@ -963,15 +1061,16 @@ void DrawMenu(void* gr, const MatchView& v, const std::string& netError) {
         DrawField(gr, Code, "Code", x, y, 78, w - 78 - 180, 30);
         DrawToggle(gr, NewCodeBtn, "New code", x + w - 176, y + 2, 92, false);
         DrawToggle(gr, CopyBtn, "Copy", x + w - 80, y + 2, 80, false); y += 36;
-        DrawField(gr, Address, "Address", x, y, 78, 230);
-        DrawField(gr, Port, "Port", x + 322, y, 46, w - 368); y += 30;
-        DrawToggle(gr, TunnelBtn, g.tunnel ? "Hosting through ngrok or another tunnel: on"
-                                           : "Hosting through ngrok or another tunnel: off", x, y, w, g.tunnel); y += 31;
+        // An address with a port leaves the other field to hosting.
+        DrawField(gr, Address, "Address", x, y, 78, 212);
+        DrawField(gr, Port, AddressColon() != std::string::npos ? "Host port" : "Port", x + 298, y, 84, w - 382); y += 30;
+        DrawToggle(gr, TunnelBtn, g.tunnel ? "Host through ngrok: on (always with a code)"
+                                           : "Host through ngrok: off (home network or bot)", x, y, w, g.tunnel); y += 31;
     } else if (waiting) {
         DrawWaiting(gr, x, y, w, 142, netError); y += 148;
     } else if (names) {
         DrawPlayers(gr, v, x, y, w, 30);
-        Centered(gr, x, y + 38, w, g.phase != Phase::Lobby ? "" : g.isHost ? "Open a level, then choose Start"
+        Centered(gr, x, y + 38, w, IsResult(g.phase) ? AgreedText(v) : g.phase != Phase::Lobby ? "" : g.isHost ? "Choose a level, then Start"
                                                                         : "Waiting for the host to start", kDim);
         y += 64;
     } else {
@@ -986,12 +1085,18 @@ void DrawMenu(void* gr, const MatchView& v, const std::string& netError) {
         DrawToggle(gr, CoopBtn, "Co-op", x + third + 4, y, third, coop);
         DrawToggle(gr, AttacksBtn, g.rules.attacks ? "Attacks on" : "Attacks off", x + 2 * (third + 4), y, third, g.rules.attacks);
     } else {
-        const char* line = !HasBadges(v.phase) ? "The host picks the mode"
-                         : IsCoop(v) ? "Co-op: you share the pegs and the balls"
-                         : v.rules.attacks ? "1v1: big shots attack!" : "1v1 without attacks";
+        const bool ahead = !InMatch(v.phase);   // about the next level, not this one
+        const Rules& r = ahead ? v.run.next.rules : v.rules;
+        const char* line = !HasBadges(v.phase) && !v.run.planned ? "The host picks the mode and the level"
+                         : r.mode == Mode::Coop ? "Co-op: you share the pegs and the balls"
+                         : r.attacks ? "1v1: big shots attack!" : "1v1 without attacks";
         Centered(gr, x, y + 6, w, line, kValue, TextSize::Small);
+        if (tell && (InMatch(v.phase) || v.run.planned))
+            Centered(gr, x, y + 25, w, ahead ? "Next: " + DealText(v.run.next) : "Level " + LevelText(v.run.level), kWhite);
     }
     y += 31;
+    if (pick) { DrawPicker(gr, x, y, w); y += kPickerH; }
+    if (tell) y += kLevelLineH;
 
     if (!online) {
         DrawButton(gr, HostBtn, "Host", x, y, half);
@@ -999,23 +1104,25 @@ void DrawMenu(void* gr, const MatchView& v, const std::string& netError) {
         int left = top + menuH - 48 - y;
         if (Enabled(LeaveBtn)) { // the connection is gone, but its match is still open
             left -= kButtonH + 4;
-            DrawButton(gr, LeaveBtn, "Leave the match", x + (w - half) / 2, y + left + 4, half);
+            DrawButton(gr, LeaveBtn, HasBadges(v.phase) ? "Leave the match" : "OK", x + (w - half) / 2, y + left + 4, half);
         } else if (Enabled(DuelBtn)) { // our button took its place on the main menu
             left -= kToggleH + 4;
             DrawToggle(gr, DuelBtn, "Peggle's own Duel", x + (w - 240) / 2, y + left + 4, 240, false);
         }
-        std::string status = "To host: choose New code, then Host. To join: fill in the code and address you were sent, then choose Join.";
-        if (g.net != NetState::Idle)
+        std::string status = "To host: choose Host, then send your friend what it shows. To join: fill in the code and address you were sent, then choose Join.";
+        const bool ended = v.phase == Phase::Disconnected && !v.endText.empty();
+        if (ended) status = v.endText;
+        else if (g.net != NetState::Idle)
             status = !netError.empty() ? netError : g.net == NetState::Failed ? "Connection failed" : "Connection closed";
-        DrawStatus(gr, x, y, w, left, status, g.net == NetState::Idle ? kDim : kRed);
+        DrawStatus(gr, x, y, w, left, status, g.net == NetState::Idle && !ended ? kDim : v.end == End::Left && ended ? kWhite : kRed);
     } else if (connected) {
         DrawButton(gr, StartBtn, "Start", x, y, third);
-        DrawButton(gr, RematchBtn, "Rematch", x + third + 4, y, third);
+        DrawButton(gr, RematchBtn, IsResult(v.phase) ? NextLabel(v) : "Rematch", x + third + 4, y, third);
         DrawButton(gr, LeaveBtn, "Leave", x + 2 * (third + 4), y, third);
     } else {
         DrawButton(gr, LeaveBtn, "Cancel", x + (w - half) / 2, y, half);
     }
-    Centered(gr, x, top + menuH - 44, w, "Tab: next   Enter: select   F8: close", kDim, TextSize::Small);
+    Centered(gr, x, top + menuH - 44, w, "Version " + std::to_string(kProtocolVersion) + "   Tab: next   Enter: select   F8: close", kDim, TextSize::Small);
     if (g.asking) DrawAsk(gr);
 }
 
@@ -1064,6 +1171,13 @@ void Draw(void* graphics, const MatchView& v, NetState net, const std::string& n
     g.phase = v.phase;
     g.isHost = v.isHost;
     g.coop = IsCoop(v);
+    g.agreed = v.run.iAgreed;
+    const Deal& next = v.run.next;  // the match moved on, or a partner chose: begin there next time
+    if (next.id && !g.cmd.pick && (next.id != g.next.id || next.level.stage != g.next.level.stage || next.level.level != g.next.level.level)) {
+        g.next = next;
+        g.level = next.level;
+        g.rules = next.rules;
+    }
     const bool nowHosting = net == NetState::Listening && g.net != net;
     g.net = net;
     if (newPhase && InMatch(v.phase)) OpenMenu(false);
@@ -1110,7 +1224,12 @@ Commands TakeCommands() {
     c.address = g.address;
     c.code = FormatJoinCode(g.code);
     c.localOnly = g.tunnel;
-    const int port = PortValue();
+    c.level.stage = g.level.stage;
+    c.level.level = g.level.level;
+    c.rules = g.rules;
+    c.rules.balls = g.rules.mode == Mode::Coop ? kCoopBalls : Rules().balls;
+    const int port = c.join ? JoinPort() : PortValue(g.port);
+    if (AddressColon() != std::string::npos) c.address.resize(AddressColon());
     c.port = port ? static_cast<uint16_t>(port) : kDefaultPort;
     g.cmd = Commands{};
     return c;
@@ -1120,6 +1239,11 @@ void SetCode(const std::string& code) {
     if (code.empty()) { Notice("Could not make a code. Try again."); return; }
     g.code.clear();
     TypeInto(Code, code);
+}
+
+void SetLevel(const LevelRef& level, bool inOrder) {
+    g.level = level;
+    g.rules.inOrder = inOrder;
 }
 
 } // namespace ui

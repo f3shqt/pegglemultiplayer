@@ -1,4 +1,4 @@
-// Shared contract between the parts of the Peggle Deluxe 1v1 mod.
+// Shared contract between the parts of the Peggle Deluxe multiplayer mod.
 // Target: 32-bit MSVC, C++17, Peggle Deluxe 1.01 (popcapgame1.exe).
 //
 // Threading rule: everything in pvp::game and pvp::ui, and Match, runs on the
@@ -12,7 +12,7 @@
 
 namespace pvp {
 
-constexpr uint16_t kProtocolVersion = 3;
+constexpr uint16_t kProtocolVersion = 5;
 constexpr uint16_t kDefaultPort = 27500;
 
 // Player 1 is the host, player 2 the joiner. Neither color matches a peg color.
@@ -40,6 +40,7 @@ struct LevelRef {
     int level = 0;              // zero-based
     uint32_t seed = 0;          // same seed -> same orange/green pegs on both PCs
 };
+constexpr int kStages = 11, kStageLevels = 5;   // 1-1 to 11-5
 
 enum class Mode : uint8_t { Versus = 0, Coop = 1 };
 
@@ -49,6 +50,7 @@ struct Rules {
     bool attacks = true;        // 1v1 only
     uint8_t bestOf = 1;         // only 1 for now
     uint8_t balls = 10;         // co-op: balls in the shared pool. 1v1: always Peggle's own 10
+    bool inOrder = false;       // go on to the next level after each game (co-op: after a win)
 };
 constexpr uint8_t kCoopBalls = 12;
 constexpr uint8_t kMaxBalls = 25; // what Peggle's ball tube can hold
@@ -68,6 +70,7 @@ constexpr float kBoardWidth = 650, kBoardHeight = 560;
 constexpr int kBoardLeft = 75, kBoardTop = 40;  // where the board starts on the 800x600 screen
 constexpr size_t kMaxFlying = 12;       // balls shown at once
 constexpr size_t kMaxFlightSteps = 4;   // moments in one message
+constexpr size_t kMaxFlightHits = 32;   // pegs in one message
 struct BallAt {
     uint16_t id = 0;            // the same ball keeps its id while it is in play
     float x = 0, y = 0;
@@ -79,32 +82,58 @@ struct FlightStep {
 struct Flight {
     uint32_t shot = 0;          // the sender's Tally::shots
     std::vector<FlightStep> steps;  // oldest first
+    std::vector<uint16_t> hits;     // pegs hit since the last message, for marking them. The board
+                                    // sent after the shot decides, and nothing is lost if it differs
+};
+
+// What the host wants to play next. Both players agree to one and the same deal before
+// it starts, so a late or repeated message about another one changes nothing.
+struct Deal {
+    uint32_t id = 0;            // goes up by one with every start and every change by the host
+    LevelRef level;             // the seed only counts in Start
+    Rules rules;
+    bool fresh = true;          // a new run: the games won start again at 0
+};
+
+// Where the two players are in their run of levels.
+struct LevelRun {
+    LevelRef level, first;      // the current or last level, and the one the run began with
+    int myWins = 0, theirWins = 0;  // 1v1 games won in this run, with the current result
+    bool over = false;          // in order: that was the last level
+    Deal next;                  // the current one while loading and playing
+    Deal usual;                 // what comes next unless the host chooses something else
+    Deal theirs;                // the last one the other player agreed to
+    bool planned = false;       // `next` is known to be the host's choice
+    bool iAgreed = false, theyAgreed = false;   // to `next`
 };
 
 // ---------------------------------------------------------------- messages
 enum class MsgType : uint8_t {
     Hello = 1,      // version, name
-    Start = 2,      // host -> client: level, rules
+    Start = 2,      // host -> client: a deal that both agreed to, or that the client saw in the lobby
     Ready = 3,      // level is loaded
     Board = 4,      // full BoardState, sent after load and after each shot
     Attack = 5,     // count = blue pegs to turn orange, seq = unique per sender
     Finished = 6,   // sender cleared all orange pegs
     OutOfBalls = 7, // sender has no balls left
-    Rematch = 8,
+    Rematch = 8,    // sender agrees to this deal
     Bye = 9,
     Ping = 10,      // net.cpp handles Ping/Pong itself
     Pong = 11,
     Forfeit = 12,   // sender restarted or left the level mid-match
     Tally = 13,     // co-op: sent when a shot starts or ends and when a free ball is earned
-    Flight = 14,    // co-op: moving balls, about 20 times a second. net.cpp drops it on a slow link
+    Flight = 14,    // co-op: moving balls, about 20 times a second. On a slow link net.cpp drops those without hits
+    Next = 15,      // host -> client: the deal the host has in mind now
 };
 
 struct Message {
     MsgType type = MsgType::Ping;
     uint16_t version = kProtocolVersion;
     std::string name;           // Hello, at most 24 bytes
-    LevelRef level;             // Start
-    Rules rules;                // Start
+    LevelRef level;             // Start, Next, Rematch: these four are a Deal
+    Rules rules;
+    uint32_t deal = 0;
+    bool fresh = true;
     Tally tally;                // Tally
     Flight flight;              // Flight
     BoardState board;           // Board
@@ -166,6 +195,8 @@ struct MatchActions {
     std::vector<std::string> notices; // short on-screen messages
 };
 
+enum class End { Dropped, Left, Refused };  // why the connection ended
+
 struct MatchView {
     Phase phase = Phase::Offline;
     bool isHost = false;
@@ -174,8 +205,12 @@ struct MatchView {
     int incoming = 0;           // queued attack pegs not applied yet
     int sentTotal = 0;
 
+    End end = End::Dropped;
+    std::string endText;        // Left, Refused: what to tell the player
+
     // The rules of the current or last level.
     Rules rules;
+    LevelRun run;
     // Co-op only. mine and theirs then both show the shared balls and the orange pegs left
     // for the team; their scores add up to the team score.
     int pool = 0;               // balls left for the team
@@ -183,7 +218,7 @@ struct MatchView {
     int theirLastShot = 0;      // pegs the partner's latest shot cleared for the team
     bool theyShooting = false;  // the partner's ball is in play
     bool partnerLeft = false;   // finishing alone
-    bool linkLost = false;      // finishing alone, and the connection is gone
+    bool linkLost = false;      // the connection is gone: co-op is finished alone, a result stands
 };
 
 class Match {
@@ -192,7 +227,8 @@ public:
     void OnConnected();
     void OnDisconnected();
     void OnMessage(const Message& m);
-    void HostStart(const LevelRef& level, const Rules& rules = Rules()); // host picked a level
+    void HostPick(const LevelRef& level, const Rules& rules);   // host chose what to play next; the partner sees it
+    void HostStart(const LevelRef& level, const Rules& rules = Rules()); // the same, and play it now or once the partner agrees
     void OnLevelLoaded(const BoardState& b);
     void OnShotStarted();                        // co-op: takes a ball from the pool. Report it at once
     void OnFreeBalls(int count);                 // co-op: earned by this player, goes into the pool
@@ -206,7 +242,7 @@ public:
     void OnBoardChanged(const BoardState& b);    // after an attack was applied: real board, resent to the peer
     void OnLevelAborted();                       // we restarted or left the level mid-match: forfeit
     void OnLoadFailed(const std::string& why);   // level did not load: both sides return to the lobby
-    void RequestRematch();
+    void RequestRematch();                       // agree to run.next; it starts when both have
     MatchActions TakeActions();
     const MatchView& View() const { return view_; }
 
@@ -214,7 +250,10 @@ public:
     static int AttackFor(int pegsHit, int orangeHit);
 
 private:
-    void StartRound(const LevelRef& level, const Rules& rules);
+    void StartNext();
+    void StartRound(const Deal& d);
+    void Refuse(const std::string& why);
+    void Gone(bool said);                        // said: with a Bye, not a lost connection
     bool Coop() const { return view_.rules.mode == Mode::Coop; }
     void CoopBegin();
     void CoopMine(const BoardState& b);
@@ -230,7 +269,6 @@ private:
     uint32_t lastSeqSeen_ = 0;
     bool meReady_ = false, theyReady_ = false;
     bool meOut_ = false, theyOut_ = false;
-    bool meRematch_ = false, theyRematch_ = false;
     Tally my_, their_;                           // co-op
     std::vector<bool> askedClear_;               // co-op: pegs already put in clearPegs
 };
@@ -255,7 +293,9 @@ bool CanModifyBoard();                                // waiting for the player 
 bool ReadBoard(BoardState& out);
 int ConvertBlueToOrange(int count, uint32_t seed);    // returns how many were changed
 bool StartLevel(const LevelRef& level);
+bool HasPlayer();             // a player name exists; without one no level opens
 bool CurrentLevel(LevelRef& out);
+std::string LevelName(int stage, int level);          // as the game shows it; empty if not known
 // Match mode: no profile, high score or save writes; no undo/replay; fixed character and
 // power on both PCs; same green/purple pegs from the seed; keeps running without focus;
 // holds the end-of-level dialog. Set before StartLevel, cleared after leaving the level.
@@ -306,8 +346,10 @@ struct Commands {               // set by input, consumed by main.cpp
     uint16_t port = kDefaultPort;
     bool haveRules = false;     // with start: the menu has a mode row, use `rules`
     Rules rules;
+    LevelRef level;             // always the level in the menu, without a seed; so are `rules`
+    bool pick = false;          // the player changed one of them
     std::string code;           // join code; empty = no code
-    bool localOnly = false;     // host for a tunnel program on this PC only
+    bool localOnly = false;     // host for a tunnel program on this PC only; never without a code
     bool newCode = false;       // "New code" chosen: main.cpp generates one and calls SetCode
 };
 void Init(void* hwnd);          // subclasses the window for F8 menu + text entry
@@ -316,6 +358,7 @@ void Notice(const std::string& text);
 void Draw(void* graphics, const MatchView& v, NetState net, const std::string& netError);
 Commands TakeCommands();
 void SetCode(const std::string& code);          // shows a generated join code in the menu
+void SetLevel(const LevelRef& level, bool inOrder); // the choice to begin with
 } // namespace ui
 
 } // namespace pvp

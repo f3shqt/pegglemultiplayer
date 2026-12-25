@@ -2,7 +2,7 @@
 
 Two modes to start with: **1v1** and **co-op**. The host picks the mode in the F8 menu, and both players get the same level with the same pegs.
 
-This is the design the two modes were built from. Both have been played between two PCs. Best of 3 and 5 are not built: every match is a single level. Numbers marked *(tune)* are starting guesses.
+Both modes have been played between two PCs in version 3; what this branch adds has not. Numbers marked *(tune)* are starting guesses.
 
 **Decided:** 1v1 attacks are on by default. The first co-op version is linked boards, with both players shooting at the same time.
 
@@ -50,6 +50,7 @@ You and your friend can test it without the mod: save a replay of a long, bouncy
 
 - **Balls:** one pool for the team, starting at 12 *(tune)*, the number the recorded solo win took. Either player's shot takes one ball from it, and any free ball either of you earns goes back in. Peggle's own ball counter shows the pool, so it also goes down when your partner shoots.
 - **Turns:** none. You both shoot at your own pace.
+- **Taken pegs:** a peg your partner's ball hits turns their color on your board at once, so you know not to aim at it. It stays solid for now: if they leave before the shot ends, that shot doesn't count.
 - **Clearing pegs:** when your partner's shot ends, the pegs they hit vanish from your board too. If your ball is still moving, they vanish once your shot is over.
 - **No balls left:** shooting is locked, but the level goes on while a ball is still moving, because it may earn a free one.
 - **The last ball:** if you both shoot it at almost the same moment, both shots count. The pool shows 0, and the next free ball pays for the extra shot.
@@ -91,7 +92,7 @@ struct Rules { Mode mode = Mode::Versus; bool attacks = true; uint8_t bestOf = 1
 ```
 - `Message` and `MatchActions` gain `Rules rules`. `MatchView` gains `rules`, `round`, `myWins` and `theirWins`.
 - `HostStart(const LevelRef&, const Rules&)`.
-- `Start` also carries the rules. `kProtocolVersion` is 3. Unknown modes, a `bestOf` other than 1 and ball counts outside 1 to 25 (what Peggle's ball tube holds) are rejected. Best of 3 and 5 will add the round number and both win counts.
+- `Start` also carries the rules. `kProtocolVersion` is 5. `Next` (host to joiner) and `Rematch` have the same body as `Start`: the level, the rules, a number for this choice, and whether the score starts again. Unknown modes, a `bestOf` other than 1 and ball counts outside 1 to 25 (what Peggle's ball tube holds) are rejected. Best of 3 and 5 will add the round number and both win counts.
 - F8 menu, host only, in the lobby: Mode, Attacks (1v1 only) and Best of (1v1 only). `ui::Commands` gains `Rules rules`.
 
 **Reused as is:** networking, the load/Ready handshake, seeding, save protection, the end-screen hold, shot counting, the mini board and forfeits.

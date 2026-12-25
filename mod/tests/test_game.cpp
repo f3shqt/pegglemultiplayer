@@ -524,6 +524,33 @@ void TestText() {
     CHECK(g_drawn == "a longer text with ! and / and ??");
 }
 
+void TestLevelNames() {
+    World w(1, false);
+    *reinterpret_cast<void**>(kAppPtr) = w.A();
+    std::vector<uint8_t> list(0x20), stage(0x70), info(0x50);
+    std::vector<void*> stages(kStages, stage.data()), levels(kStageLevels, info.data());
+    CHECK(HasPlayer()); At<void*>(w.A(), 0x878) = nullptr; CHECK(!HasPlayer());
+    CHECK(LevelName(2, 3).empty());                 // no list yet
+    At<void*>(w.A(), 0x858) = list.data();
+    CHECK(LevelName(2, 3).empty());
+    At<void**>(list.data(), 0x10) = stages.data(); At<void**>(list.data(), 0x14) = stages.data() + kStages;
+    At<void**>(stage.data(), 0x5C) = levels.data(); At<void**>(stage.data(), 0x60) = levels.data() + kStageLevels;
+    CHECK(LevelName(2, 3).empty());                 // not a level
+    At<uint32_t>(info.data(), 0) = kLevelInfoVtable; At<int>(info.data(), 0xC) = 3; At<int>(info.data(), 0x10) = 2;
+    memcpy(&At<char>(info.data(), 0x34), "Short name", 10);
+    At<uint32_t>(info.data(), 0x44) = 10; At<uint32_t>(info.data(), 0x48) = 15;
+    CHECK(LevelName(2, 3) == "Short name");
+    CHECK(LevelName(2, 4).empty() && LevelName(3, 3).empty());      // the level says it is another one
+    CHECK(LevelName(-1, 0).empty() && LevelName(11, 0).empty() && LevelName(0, 5).empty() && LevelName(0, -1).empty());
+    At<const char*>(info.data(), 0x34) = "A name longer than sixteen";
+    At<uint32_t>(info.data(), 0x44) = 26; At<uint32_t>(info.data(), 0x48) = 31;
+    CHECK(LevelName(2, 3) == "A name longer than sixteen");
+    At<uint32_t>(info.data(), 0x44) = 32; CHECK(LevelName(2, 3).empty());   // not a string
+    At<uint32_t>(info.data(), 0x44) = 4000; At<uint32_t>(info.data(), 0x48) = 5000; CHECK(LevelName(2, 3).empty());
+    At<uint32_t>(info.data(), 0x44) = 26; At<uint32_t>(info.data(), 0x48) = 31;
+    At<void**>(list.data(), 0x14) = stages.data() + 3; CHECK(LevelName(2, 3).empty());      // another number of stages
+}
+
 int __fastcall FontCharWidth(void*, void*, int c, int) { return (c & 255) == 'i' ? 4 : 10; }
 int g_buttonStyle = -1;
 void __cdecl ButtonColors(int style) { g_buttonStyle = style; }
@@ -916,6 +943,7 @@ int main(int argc, char** argv) {
     TestMatchRules();
     TestOrdinaryGame();
     TestText();
+    TestLevelNames();
     TestFonts();
     TestArt();
     TestMouseAndSound();

@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include "../src/partner_ball.h"
 #include "../src/pvp.h"
 #include "bot_ball.h"
 
@@ -45,6 +46,7 @@ static const Skill kSkills[] = {
 struct Options {
     bool host = false, loopback = false, generate = false;
     bool coop = false;          // only used with --host; otherwise the host decides
+    bool inOrder = false;       // the same
     std::string address = "127.0.0.1", name = "PeggleBot";
     std::string code;           // join code, never shown
     uint16_t port = kDefaultPort;
@@ -172,11 +174,17 @@ private:
         if (!connected_) return;
 
         if (opt_.host && match_.View().phase == Phase::Lobby) {
-            LevelRef level = opt_.level;
+            const LevelRun& run = match_.View().run;
+            LevelRef level = run.planned ? run.next.level : opt_.level; // after a failed load: on from there
             level.seed = rng_();
             Rules rules;
+            rules.inOrder = opt_.inOrder;
             if (opt_.coop) { rules.mode = Mode::Coop; rules.balls = static_cast<uint8_t>(opt_.balls); }
             match_.HostStart(level, rules);
+            Apply();
+        }
+        if (match_.View().run.theyAgreed && !match_.View().run.iAgreed) { // whatever level comes next
+            match_.RequestRematch();
             Apply();
         }
         if (match_.View().phase != Phase::Loading) loading_ = false; // the other side called it off
@@ -188,7 +196,7 @@ private:
         }
         if (match_.View().phase == Phase::Playing && playing_) {
             if (Coop()) PlayCoop();
-            else if (!out_ && Clock::now() >= nextShot_) Shoot(PickPegs());
+            else if (!out_ && Clock::now() >= nextShot_) Shoot(PickPegs(board_.pegs));
         }
         AfterGame();
     }
@@ -228,7 +236,11 @@ private:
         if (v.pool <= 0 || Clock::now() < nextShot_) return;
         const bool polite = v.myShots >= v.theirShots + opt_.lead || v.pool == 1;
         if (polite && Clock::now() < lastResort_) return;
-        flight_ = bot::AimLike(board_.pegs, PickPegs(), rng_);
+        // Aim now, with everything the partner's moving ball has hit already gone.
+        std::vector<Peg> open = board_.pegs;
+        for (Peg& p : open) p.cleared |= taken_.Has(p.id);
+        flight_ = bot::AimLike(open, PickPegs(open), rng_);
+        told_ = 0;
         flying_ = true;
         shotAt_ = Clock::now();
         landAt_ = After(std::min(flight_.path.size() / 100.0, Speed() * 0.7));  // 100 ticks a second
@@ -254,9 +266,13 @@ private:
             step.balls.push_back({1, static_cast<float>(flight_.path[i].x), static_cast<float>(flight_.path[i].y)});
         }
         ballOut_.flight.steps.push_back(step);
-        if (!landed && ballOut_.flight.steps.size() < 3) return;
+        const size_t tick = landed || all <= 0 ? flight_.path.size() : static_cast<size_t>(ms / all * flight_.path.size());
+        while (told_ < flight_.hits.size() && flight_.hitAt[told_] <= tick && ballOut_.flight.hits.size() < kMaxFlightHits)
+            ballOut_.flight.hits.push_back(board_.pegs[flight_.hits[told_++]].id);
+        if (!landed && ballOut_.flight.hits.empty() && ballOut_.flight.steps.size() < 3) return;
         if (net_ && connected_) net_->Send(ballOut_);
         ballOut_.flight.steps.clear();
+        ballOut_.flight.hits.clear();
     }
 
     void FinishCoopShot(const ShotResult& r, bool freeBall) {
@@ -273,7 +289,11 @@ private:
         const int incomingBefore = match_.View().incoming;
         match_.OnMessage(m);
         const MatchView& v = match_.View();
+        taken_.Follow(Coop() && v.theyShooting ? static_cast<uint32_t>(v.theirShots) : 0);
         switch (m.type) {
+        case MsgType::Flight:
+            taken_.Add(m.flight, board_.pegs.size());
+            break;
         case MsgType::Hello:
             if (m.version != kProtocolVersion) {
                 Say("The other player has a different mod version (theirs %u, ours %u).", m.version, kProtocolVersion);
@@ -292,9 +312,8 @@ private:
             Say("  %s is out of balls with %d orange left.", v.theirName.c_str(), v.theirs.orangeLeft);
             break;
         case MsgType::Rematch:
-            Say("%s wants a rematch. Accepted.", v.theirName.c_str());
-            match_.RequestRematch();
-            break;
+            if (IsOver(v.phase)) Say("%s wants to play on. Accepted.", v.theirName.c_str());
+            break;                      // Tick agrees
         case MsgType::Board:
             if (loading_) CopyBoard(m.board);
             break;
@@ -379,13 +398,13 @@ private:
     }
 
     // The pegs a shot by a player of this skill would clear, in order.
-    std::vector<int> PickPegs() {
+    std::vector<int> PickPegs(std::vector<Peg>& pegs) {
         const Skill& s = *opt_.skill;
         std::vector<Peg*> open, orange;
         std::vector<int> picked;
-        std::vector<char> taken(board_.pegs.size());
-        const auto index = [&](const Peg* p) { return static_cast<int>(p - board_.pegs.data()); };
-        for (Peg& p : board_.pegs) {
+        std::vector<char> taken(pegs.size());
+        const auto index = [&](const Peg* p) { return static_cast<int>(p - pegs.data()); };
+        for (Peg& p : pegs) {
             if (p.cleared) continue;
             open.push_back(&p);
             if (p.type == PegType::Orange) orange.push_back(&p);
@@ -506,7 +525,8 @@ private:
             Say("%s: %s. Orange left: bot %d, %s %d. Score: bot %d, %s %d.",
                 shown_ == Phase::Offline ? "Result" : "Result corrected", who.c_str(), v.mine.orangeLeft,
                 v.theirName.c_str(), v.theirs.orangeLeft, v.mine.score, v.theirName.c_str(), v.theirs.score);
-        if (shown_ == Phase::Offline) { ++finished_; overAt_ = After(0.5); askedRematch_ = false; }
+        if (shown_ == Phase::Offline) { ++finished_; overAt_ = After(0.5); }
+        if (v.rules.inOrder && !Coop()) Say("  Games won: bot %d, %s %d.", v.run.myWins, v.theirName.c_str(), v.run.theirWins);
         shown_ = v.phase;
         playing_ = false;
     }
@@ -521,8 +541,7 @@ private:
     void AfterGame() { // only with --games: keep going without a person
         if (!opt_.games || !IsOver(match_.View().phase) || Clock::now() < overAt_) return;
         if (finished_ >= opt_.games) { RecordResult(); done_ = true; return; }
-        if (askedRematch_) return;
-        askedRematch_ = true;
+        if (match_.View().run.iAgreed) return;
         match_.RequestRematch();
         Apply();
     }
@@ -538,13 +557,15 @@ private:
     std::vector<uint16_t> pendingClear_;
     bool flying_ = false;
     bot::FlightPath flight_;
+    size_t told_ = 0;                           // how many of its pegs the partner knows of
+    TakenPegs taken_;                           // hit by the partner's moving ball
     Clock::time_point shotAt_;
     Message ballOut_;
     uint32_t lastStep_ = 0;
     int theirShots_ = 0, theirShotsSaid_ = 0;
     Phase shown_ = Phase::Offline;
     bool connected_ = false, loading_ = false, playing_ = false, out_ = false;
-    bool quiet_ = false, done_ = false, askedRematch_ = false;
+    bool quiet_ = false, done_ = false;
     int shots_ = 0, finished_ = 0, won_ = 0, lost_ = 0, drawn_ = 0, exitCode_ = 0;
 };
 
@@ -584,6 +605,7 @@ static int Usage(const char* problem) {
            "  --seed N        repeat the same bot choices\n"
            "  --host          listen instead of joining, and start matches itself\n"
            "  --level S-L     level to start with --host (default 1-1)\n"
+           "  --in-order      with --host: go on to the next level after each game\n"
            "  --coop          with --host: play co-op instead of 1v1\n"
            "  --balls N       with --host --coop: shared balls, 1 to 25 (default 12)\n"
            "  --wait S        seconds to wait for the other board (default 20)\n"
@@ -603,6 +625,7 @@ int main(int argc, char** argv) {
         if (a == "--loopback") { o.loopback = true; continue; }
         if (a == "--generate") { o.generate = true; continue; }
         if (a == "--coop") { o.coop = true; continue; }
+        if (a == "--in-order") { o.inOrder = true; continue; }
         if (i + 1 >= argc) return Usage(("Unknown option or missing value: " + a).c_str());
         const std::string v = argv[++i];
         char* end = nullptr;

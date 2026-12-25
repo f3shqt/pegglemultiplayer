@@ -123,8 +123,35 @@ static void TestUnits() {
         h.OnMessage(m);
         CHECK(h.View().phase == Phase::Disconnected);
         CHECK(CountType(h.TakeActions().send, MsgType::Bye) == 1);
+        CHECK(h.View().end == End::Refused && h.View().endText.find("Your multiplayer mod is older (version 5, not 6)") == 0);
+        h.OnMessage(Msg(MsgType::Bye)); h.OnDisconnected(); CHECK(h.View().end == End::Refused);  // theirs, and the end of the link
+        h.OnConnected(); m.version = kProtocolVersion - 1; m.name = "Bob"; h.OnMessage(m); h.TakeActions();
+        CHECK(h.View().endText.find("Bob has an older multiplayer mod (version 4, not 5)") == 0);
         h.OnConnected(); h.OnMessage(Msg(MsgType::Hello)); // a new peer can still connect
         CHECK(h.View().phase == Phase::Lobby && h.View().theirName == "Opponent");
+    }
+    for (bool said : {true, false}) { // the other player leaves, or the connection drops
+        Match h, c; ToLobby(h, c);
+        if (said) h.OnMessage(Msg(MsgType::Bye)); else h.OnDisconnected();
+        CHECK(h.View().phase == Phase::Disconnected && h.View().end == (said ? End::Left : End::Dropped));
+        CHECK(h.View().endText == (said ? "Bob left" : ""));
+        MatchActions a = h.TakeActions();
+        CHECK(a.notices.size() == 1 && a.notices[0] == (said ? "Bob left" : "Connection lost") && a.send.empty());
+    }
+    for (bool said : {true, false}) for (int who = 0; who < 3; ++who) { // after the result it stands, with its score
+        Match h, c; ToPlaying(h, c, lvl);
+        if (who < 2) (who ? h : c).OnBoardCleared(); else { h.OnLevelAborted(); c.OnLevelAborted(); }
+        Pump(h, c); const Phase before = h.View().phase; const int wins = h.View().run.myWins;
+        CHECK(before == (who == 0 ? Phase::Lost : who == 1 ? Phase::Won : Phase::Draw));
+        h.RequestRematch();                                 // not sent yet
+        if (said) h.OnMessage(Msg(MsgType::Bye)); else h.OnDisconnected();
+        CHECK(h.View().phase == before && h.View().linkLost && h.View().run.myWins == wins);
+        MatchActions a = h.TakeActions(); CHECK(a.send.empty() && !a.loadLevel);
+        CHECK(!a.notices.empty() && a.notices.back() == (said ? "Bob left" : "Connection lost"));
+        h.OnDisconnected(); h.RequestRematch(); h.HostStart(LevelRef()); h.OnMessage(Msg(MsgType::Rematch)); h.OnBoardChanged(lvl);
+        h.OnLevelAborted(); h.OnShotFinished(Shot(lvl, 9, 1)); a = h.TakeActions();
+        CHECK(h.View().phase == before && a.send.empty() && !a.loadLevel && CountType(a.send, MsgType::Start) == 0);
+        ToLobby(h, c); CHECK(!h.View().linkLost);           // and a new connection is a fresh one
     }
     { // attacks queue, wait for our shot to end, then land
         Match h, c; ToPlaying(h, c, lvl);
@@ -340,7 +367,7 @@ static void TestUnits() {
     }
     { // every message in every phase, then a disconnect: no crash, no illegal result
         for (int phase = 0; phase < 6; ++phase)
-            for (int t = 0; t <= 15; ++t) {
+            for (int t = 0; t <= 16; ++t) {
                 Match h, c;
                 if (phase == 1) c.Begin(false, "Bob");
                 if (phase == 2) ToLobby(h, c);
@@ -354,8 +381,9 @@ static void TestUnits() {
                 if (phase == 0) CHECK(c.View().phase == Phase::Offline);
                 if (phase == 5 && t != 9) CHECK(c.View().phase == before);
                 c.TakeActions();
+                const Phase after = c.View().phase;
                 c.OnDisconnected();
-                CHECK(c.View().phase == (phase == 0 ? Phase::Offline : Phase::Disconnected));
+                CHECK(c.View().phase == (phase == 0 ? Phase::Offline : Over(after) ? after : Phase::Disconnected));
                 c.TakeActions();
                 c.OnShotFinished(Shot(lvl, 40, 9)); c.OnBoardCleared(); c.OnOutOfBalls(); c.RequestRematch();
                 MatchActions a = c.TakeActions();
@@ -380,6 +408,148 @@ static BoardState Without(BoardState b, std::initializer_list<int> gone) {
     return b;
 }
 static bool Both(const Match& a, const Match& b, Phase p) { return a.View().phase == p && b.View().phase == p; }
+
+// ------------------------------------------------------------- which level comes next
+static int Spot(const LevelRef& l) { return l.stage * kStageLevels + l.level; }
+static LevelRef At(int spot, uint32_t seed = 5) { LevelRef l; l.stage = spot / kStageLevels; l.level = spot % kStageLevels; l.seed = seed; return l; }
+static Rules InOrder(Mode mode = Mode::Versus) { Rules r = mode == Mode::Coop ? CoopRules(3) : Rules(); r.inOrder = true; return r; }
+static bool SameNext(const Match& h, const Match& c) {
+    const Deal &a = h.View().run.next, &b = c.View().run.next;
+    return a.id == b.id && a.fresh == b.fresh && Spot(a.level) == Spot(b.level) && a.rules.mode == b.rules.mode &&
+           a.rules.inOrder == b.rules.inOrder && a.rules.attacks == b.rules.attacks && a.rules.balls == b.rules.balls;
+}
+static bool Score(const Match& h, const Match& c, int host, int client) {
+    return h.View().run.myWins == host && h.View().run.theirWins == client && c.View().run.myWins == client && c.View().run.theirWins == host;
+}
+static void Load(Match& h, Match& c, const BoardState& lvl) {
+    Pump(h, c); CHECK(Both(h, c, Phase::Loading));
+    CHECK(Spot(h.View().run.level) == Spot(c.View().run.level) && h.View().rules.inOrder == c.View().rules.inOrder);
+    h.OnLevelLoaded(lvl); c.OnLevelLoaded(lvl); Pump(h, c); CHECK(Both(h, c, Phase::Playing));
+}
+static void Agree(Match& h, Match& c, bool hostFirst) {
+    (hostFirst ? h : c).RequestRematch(); Pump(h, c); CHECK(Over(h.View().phase) && Over(c.View().phase));
+    CHECK((hostFirst ? c : h).View().run.theyAgreed);
+    (hostFirst ? c : h).RequestRematch();
+}
+
+static void TestLevels() {
+    const BoardState lvl = MakeLevel();
+    { // 1v1 in order, from 1-1 to 11-5: every game moves on, a draw counts for neither
+        Match h, c; ToLobby(h, c);
+        CHECK(!c.View().run.planned);
+        h.HostPick(At(0), InOrder()); Pump(h, c);
+        CHECK(c.View().phase == Phase::Lobby && c.View().run.planned && SameNext(h, c)); // the joiner sees it before the start
+        h.HostStart(At(0), InOrder());
+        int host = 0, client = 0;
+        for (int n = 0; n < 55; ++n) {
+            Load(h, c, lvl);
+            CHECK(Spot(h.View().run.level) == n && Score(h, c, host, client));
+            if (n % 3 == 0) { h.OnBoardCleared(); ++host; }
+            else if (n % 3 == 1) { c.OnBoardCleared(); ++client; }
+            else { h.OnLevelAborted(); c.OnLevelAborted(); }
+            Pump(h, c);
+            CHECK(Over(h.View().phase) && Opposite(h.View().phase, c.View().phase) && Score(h, c, host, client) && SameNext(h, c));
+            CHECK(h.View().run.over == (n == 54) && c.View().run.over == (n == 54));
+            CHECK(Spot(h.View().run.next.level) == (n + 1) % 55 && h.View().run.next.fresh == (n == 54));
+            Agree(h, c, n % 2 == 0);
+        }
+        Load(h, c, lvl); CHECK(Spot(c.View().run.level) == 0 && Score(h, c, 0, 0) && !c.View().run.over);  // from the start again
+    }
+    { // co-op in order: on after a win, again after a loss, and the end
+        Match h, c; ToLobby(h, c);
+        h.HostStart(At(52), InOrder(Mode::Coop));
+        for (int n = 52; n < 55; ++n) for (bool win : {false, true}) {
+            Load(h, c, lvl); CHECK(Spot(h.View().run.level) == n);
+            if (win) { h.OnBoardCleared(); }
+            else for (int k = 0; k < 3; ++k) { h.OnShotStarted(); h.OnShotFinished(Shot(lvl, 0, 0)); Pump(h, c); }
+            Pump(h, c); CHECK(Both(h, c, win ? Phase::Won : Phase::Lost) && SameNext(h, c) && Score(h, c, 0, 0));
+            CHECK(Spot(c.View().run.next.level) == (win ? n == 54 ? 52 : n + 1 : n) && c.View().run.over == (win && n == 54));
+            Agree(h, c, win);
+        }
+        Load(h, c, lvl); CHECK(Spot(c.View().run.level) == 52);
+    }
+    { // co-op: one player leaves, the other clears it alone: the team moves on, though the host had thought otherwise
+        for (int who = 0; who < 2; ++who) {
+            Match h, c; ToLobby(h, c); h.HostStart(At(7), InOrder(Mode::Coop)); Load(h, c, lvl);
+            Match &gone = who ? c : h, &stays = who ? h : c;
+            gone.OnLevelAborted(); Pump(h, c);
+            CHECK(gone.View().phase == Phase::Lost && stays.View().phase == Phase::Playing && Spot(gone.View().run.next.level) == 7);
+            gone.RequestRematch(); Pump(h, c);
+            stays.OnBoardCleared(); Pump(h, c);
+            CHECK(stays.View().phase == Phase::Won && SameNext(h, c) && Spot(h.View().run.next.level) == 8);
+            for (int k = 0; k < 2 && Over(h.View().phase); ++k) { h.RequestRematch(); c.RequestRematch(); Pump(h, c); }
+            CHECK(Both(h, c, Phase::Loading) && Spot(h.View().run.level) == 8 && Spot(c.View().run.level) == 8);
+        }
+    }
+    { // one level: again the same; the host can choose another, also after the partner agreed
+        Match h, c; ToLobby(h, c); h.HostStart(At(9)); Load(h, c, lvl);
+        h.OnBoardCleared(); Pump(h, c); CHECK(SameNext(h, c) && Spot(c.View().run.next.level) == 9 && Score(h, c, 1, 0));
+        c.RequestRematch(); Pump(h, c); CHECK(h.View().run.theyAgreed);
+        h.HostPick(At(30), InOrder());
+        c.RequestRematch();                     // crosses with the change: already agreed, so nothing is sent
+        CHECK(!h.View().run.theyAgreed); Pump(h, c);
+        CHECK(SameNext(h, c) && !c.View().run.iAgreed && c.View().run.next.fresh);
+        h.RequestRematch(); Pump(h, c); CHECK(h.View().phase == Phase::Won);    // not before the partner agrees again
+        c.RequestRematch(); Load(h, c, lvl); CHECK(Spot(c.View().run.level) == 30 && Score(h, c, 0, 0) && c.View().rules.inOrder);
+        h.HostPick(At(1), Rules()); CHECK(h.TakeActions().send.empty());    // not during a game
+        c.HostPick(At(1), Rules()); CHECK(c.TakeActions().send.empty());    // and never by the client
+    }
+    { // late, repeated and odd messages change nothing
+        Match h, c; ToLobby(h, c); h.HostStart(At(3), InOrder()); Load(h, c, lvl);
+        h.OnBoardCleared(); Pump(h, c); c.RequestRematch();
+        const std::vector<Message> old = c.TakeActions().send; CHECK(old.size() == 1 && old[0].type == MsgType::Rematch);
+        for (int k = 0; k < 3; ++k) h.OnMessage(old[0]);
+        h.RequestRematch(); Load(h, c, lvl); CHECK(Spot(h.View().run.level) == 4);
+        h.OnMessage(old[0]);                    // during the next game
+        c.OnBoardCleared(); Pump(h, c); CHECK(SameNext(h, c) && Score(h, c, 1, 1));
+        h.OnMessage(old[0]); CHECK(!h.View().run.theyAgreed);
+        h.RequestRematch(); Pump(h, c); CHECK(h.View().phase == Phase::Lost && c.View().phase == Phase::Won);
+        const Deal d = c.View().run.next;
+        for (int k = 0; k < 8; ++k) {           // a host that makes no sense
+            Message m = Msg(MsgType::Next);
+            m.deal = d.id + 1; m.level = At(20);
+            if (k == 0) m.level.stage = 11;
+            if (k == 1) m.level.level = 5;
+            if (k == 2) m.level.stage = -1;
+            if (k == 3) m.rules.balls = 0;
+            if (k == 4) m.rules.bestOf = 3;
+            if (k == 5) m.deal = d.id - 1;
+            if (k == 6) m.deal = d.id + 2;
+            if (k == 7) m.rules.mode = static_cast<Mode>(7);
+            c.OnMessage(m); CHECK(SameNext(h, c));
+            m.type = MsgType::Start; ++m.deal; c.OnMessage(m); CHECK(c.View().phase == Phase::Won);  // we had not agreed
+        }
+        c.TakeActions(); c.RequestRematch(); c.TakeActions();
+        Message m = Msg(MsgType::Start); m.deal = d.id + 1; m.level = At(20); m.fresh = false; m.rules = d.rules;
+        c.OnMessage(m);                         // not what both agreed to: better to stop than to play different levels
+        const MatchActions a = c.TakeActions();
+        CHECK(c.View().phase == Phase::Disconnected && !a.loadLevel && CountType(a.send, MsgType::Bye) == 1);
+    }
+    { // a start that failed keeps the level and the score, and so does the next try
+        Match h, c; ToLobby(h, c); h.HostStart(At(3), InOrder()); Load(h, c, lvl);
+        c.OnBoardCleared(); Pump(h, c); Agree(h, c, true); Pump(h, c); CHECK(Both(h, c, Phase::Loading));
+        c.OnLoadFailed(""); Pump(h, c); CHECK(Both(h, c, Phase::Lobby) && SameNext(h, c) && Spot(h.View().run.next.level) == 4);
+        h.HostStart(At(4), InOrder()); Load(h, c, lvl); CHECK(Score(h, c, 0, 1) && Spot(c.View().run.level) == 4);
+        h.OnBoardCleared(); Pump(h, c); Agree(h, c, false); Pump(h, c); h.OnLoadFailed(""); Pump(h, c);
+        h.HostStart(At(40), InOrder()); Load(h, c, lvl); CHECK(Score(h, c, 0, 0) && Spot(c.View().run.level) == 40); // another one: a new run
+    }
+    for (int who = 0; who < 2; ++who) { // one leaves while the other still loads, and then that load fails: no game, no score
+        Match h, c; ToLobby(h, c); h.HostStart(At(3), InOrder()); Load(h, c, lvl);
+        h.OnBoardCleared(); Pump(h, c); Agree(h, c, true); Pump(h, c);
+        Match &gone = who ? c : h, &slow = who ? h : c;
+        gone.OnLevelLoaded(lvl); Pump(h, c); gone.OnLevelAborted();
+        slow.OnLoadFailed(""); Pump(h, c);
+        CHECK(Both(h, c, Phase::Lobby) && Score(h, c, 1, 0) && SameNext(h, c) && Spot(c.View().run.next.level) == 4);
+        h.HostStart(At(4), InOrder()); Load(h, c, lvl); CHECK(Score(h, c, 1, 0) && Spot(c.View().run.level) == 4);
+    }
+    { // the connection drops at the result: nothing more is agreed; the next connection starts at 0
+        Match h, c; ToLobby(h, c); h.HostStart(At(3), InOrder()); Load(h, c, lvl); h.OnBoardCleared(); Pump(h, c);
+        h.RequestRematch(); h.TakeActions(); h.OnDisconnected(); c.OnDisconnected();
+        h.HostPick(At(9), Rules()); h.RequestRematch(); c.RequestRematch();
+        CHECK(h.TakeActions().send.empty() && c.TakeActions().send.empty());
+        ToLobby(h, c); CHECK(Score(h, c, 0, 0) && h.View().run.next.id == 0 && !c.View().run.planned);
+    }
+}
 
 static void TestCoop() {
     const BoardState lvl = MakeLevel(2, 6);     // pegs 0 and 1 are orange
@@ -477,7 +647,7 @@ static void TestCoop() {
         h.HostStart(LevelRef(), CoopRules()); CHECK(h.View().phase == Phase::Loading);
     }
     { // 1v1 messages mean nothing in co-op, and strange ones do no harm
-        for (int t = 0; t <= 15; ++t) {
+        for (int t = 0; t <= 16; ++t) {
             Match h, c; ToCoop(h, c, lvl);
             Message m = Msg(static_cast<MsgType>(t)); m.seq = 1; m.count = 3; m.board = MakeLevel(1, 1);
             m.tally = {90000, 90000, 100000, 7};
@@ -533,14 +703,14 @@ public:
         int done = 0;
         for (now_ = 0; now_ < 3000000; ++now_) {
             if (now_ == dropAt) {
-                for (auto& s : s_) { s.m.OnDisconnected(); s.m.TakeActions(); CHECK(s.m.View().phase == Phase::Disconnected); }
+                for (auto& s : s_) { const Phase was = s.m.View().phase; s.m.OnDisconnected(); s.m.TakeActions(); CHECK(s.m.View().phase == (Over(was) ? was : Phase::Disconnected)); }
                 ++st_.disconnects;
                 return;
             }
             for (int i = 0; i < 2; ++i) Step(i);
             if (s_[0].m.View().phase == Phase::Lobby) { // first start, or again after a failed load
-                LevelRef l; l.seed = rng_();
-                s_[0].m.HostStart(l); Drain(0, false);
+                const auto& run = s_[0].m.View().run;
+                s_[0].m.HostStart(At(run.planned ? Spot(run.next.level) : R(0, 54), rng_()), InOrder()); Drain(0, false);
             }
             const bool quiet = s_[0].inbox.empty() && s_[1].inbox.empty();
             if (quiet && Over(s_[0].m.View().phase) && s_[0].rematchAt < 0 && s_[1].rematchAt < 0) {
@@ -559,6 +729,9 @@ private:
         Side& to = s_[1 - from];
         to.lastDelivery = std::max(to.lastDelivery, now_ + R(1, maxDelay_));
         to.inbox.emplace_back(to.lastDelivery, m);
+        if ((m.type == MsgType::Rematch || m.type == MsgType::Next) && R(0, 1)) to.inbox.emplace_back(to.lastDelivery, m); // twice
+        if (m.type == MsgType::Rematch) agreed_[from].push_back(m);
+        else if (!agreed_[from].empty() && R(0, 9) == 0) to.inbox.emplace_back(to.lastDelivery, agreed_[from][0]);          // or late
         // Replay an old attack later on; it must change nothing.
         if (m.type == MsgType::Attack) old_[from].push_back(m);
         if (!old_[from].empty() && m.type == MsgType::Board && R(0, 4) == 0) {
@@ -698,6 +871,11 @@ private:
         ++st_.games;
         const MatchView &a = s_[0].m.View(), &b = s_[1].m.View();
         CHECK(Opposite(a.phase, b.phase));
+        CHECK(SameNext(s_[0].m, s_[1].m) && Spot(a.run.level) == Spot(b.run.level));
+        if (Spot(a.run.level) == Spot(a.run.first) && a.run.myWins + a.run.theirWins <= 1) wins_[0] = wins_[1] = 0;
+        wins_[0] += a.phase == Phase::Won; wins_[1] += b.phase == Phase::Won;
+        CHECK(Score(s_[0].m, s_[1].m, wins_[0], wins_[1]));
+        CHECK(Spot(a.run.next.level) == (a.run.over ? Spot(a.run.first) : Spot(a.run.level) + 1));
         CHECK(a.theirs.orangeLeft == b.mine.orangeLeft && b.theirs.orangeLeft == a.mine.orangeLeft);
         CHECK(a.theirs.score == b.mine.score && b.theirs.score == a.mine.score);
         const bool ca = a.mine.orangeLeft == 0, cb = b.mine.orangeLeft == 0;
@@ -728,7 +906,8 @@ private:
     std::mt19937 rng_;
     Stats& st_;
     Side s_[2];
-    std::vector<Message> old_[2];
+    std::vector<Message> old_[2], agreed_[2];
+    int wins_[2] = {};
     long now_ = 0;
     int maxDelay_ = 1;
 };
@@ -759,7 +938,9 @@ public:
             if (now_ == dropAt) Drop();
             for (int i = 0; i < 2; ++i) Step(i);
             if (linked_ && s_[0].m.View().phase == Phase::Lobby) {
-                s_[0].m.HostStart(LevelRef(), CoopRules(R(1, 12))); Drain(0);
+                Rules r = CoopRules(R(1, 12)); r.inOrder = true;
+                const auto& run = s_[0].m.View().run;
+                s_[0].m.HostStart(At(run.planned ? Spot(run.next.level) : R(0, 54)), r); Drain(0);
             }
             const bool quiet = s_[0].inbox.empty() && s_[1].inbox.empty() && !s_[0].flying && !s_[1].flying;
             if (!quiet) continue;
@@ -770,7 +951,7 @@ public:
             } else if (Over(a) && Over(b) && s_[0].rematchAt < 0 && s_[1].rematchAt < 0) {
                 Judge();
                 if (--games == 0) return;
-                for (auto& s : s_) if (!s.asked) s.rematchAt = now_ + R(1, 100);
+                for (auto& s : s_) if (!s.m.View().run.iAgreed) s.rematchAt = now_ + R(1, 100);
             }
         }
         CHECK(!"co-op game got stuck");
@@ -934,6 +1115,9 @@ private:
     void Judge() {
         ++st_.games;
         const MatchView &a = s_[0].m.View(), &b = s_[1].m.View();
+        CHECK(SameNext(s_[0].m, s_[1].m) && Spot(a.run.level) == Spot(b.run.level));
+        const bool on = a.phase == Phase::Won || b.phase == Phase::Won;     // the one who stayed may have cleared it
+        CHECK(Spot(a.run.next.level) == (!on ? Spot(a.run.level) : a.run.over ? Spot(a.run.first) : Spot(a.run.level) + 1));
         if (s_[0].left || s_[1].left) {
             CHECK((!s_[0].left || a.phase == Phase::Lost) && (!s_[1].left || b.phase == Phase::Lost));
             return;
@@ -966,6 +1150,7 @@ private:
 
 int main() {
     TestUnits();
+    TestLevels();
     TestCoop();
     std::printf("unit tests: %d checks, %d failed\n", g_checks, g_failed);
     Stats st;

@@ -46,12 +46,17 @@ void Log(const char* format, ...) {
     fflush(g_log);
 }
 
-void OpenLog() {
+std::wstring NextToUs(const wchar_t* file) {
     std::vector<wchar_t> buf(32768);
     const DWORD n = GetModuleFileNameW(g_self, buf.data(), static_cast<DWORD>(buf.size()));
-    std::wstring path(buf.data(), n);
-    path = path.substr(0, path.find_last_of(L"\\/") + 1) + L"PegglePvP.log";
-    g_log = _wfsopen(path.c_str(), L"w", _SH_DENYNO);
+    const std::wstring path(buf.data(), n);
+    return path.substr(0, path.find_last_of(L"\\/") + 1) + file;
+}
+
+void OpenLog() {
+    const std::wstring log = NextToUs(L"PegglePvP.log");
+    MoveFileExW(log.c_str(), NextToUs(L"PegglePvP.old.log").c_str(), MOVEFILE_REPLACE_EXISTING); // may tell of a crash
+    g_log = _wfsopen(log.c_str(), L"w", _SH_DENYNO);
 }
 
 uint32_t Now() {                        // milliseconds, finer than GetTickCount
@@ -88,6 +93,7 @@ struct App {
     int loadTries = 0;
     int loadWait = 0;
     LevelRef level;
+    int savedLevel = -1;        // what the ini file says now, see SaveLevel
     bool coopReady = false;     // the game side of co-op could be installed
 
     // Match mode protects the player's save, so it stays on for as long as a
@@ -107,6 +113,8 @@ struct App {
     uint32_t shotAt = 0, lastStep = 0;
     bool ballsOut = false;              // the partner has been shown a ball in this shot
     PartnerBall partner;
+    std::vector<bool> told;             // pegs that were gone before our shot, or that we told about
+    TakenPegs taken;                    // hit by the partner's ball, but not removed yet
 };
 App* g_app = nullptr;
 
@@ -125,6 +133,7 @@ void ResetRound() {
     a.flight = Flight();
     a.ballsOut = false;
     a.partner.Clear();
+    a.taken = TakenPegs();
 }
 
 void SetMatchMode(bool on) {
@@ -134,6 +143,35 @@ void SetMatchMode(bool on) {
     game::SetMatchMode(on);
     if (!on) game::SetCoop(false);
     Log("match mode %s", on ? "on" : "off");
+}
+
+// The host's last level, in the mod's own file: where to begin next time.
+void LoadLevel() {
+    const std::wstring ini = NextToUs(L"PegglePvP.ini");
+    const auto read = [&](const wchar_t* key, int most) {
+        const int n = static_cast<int>(GetPrivateProfileIntW(L"Host", key, 1, ini.c_str()));
+        return n >= 1 && n <= most ? n - 1 : 0;
+    };
+    LevelRef level;
+    level.stage = read(L"Stage", kStages);
+    level.level = read(L"Level", kStageLevels);
+    ui::SetLevel(level, GetPrivateProfileIntW(L"Host", L"InOrder", 0, ini.c_str()) == 1);
+}
+
+void SaveLevel() {
+    const MatchView& v = g_app->match.View();
+    if (!v.isHost || !v.run.next.id || v.phase == Phase::Lobby) return;    // nothing chosen, or still choosing
+    const LevelRef& level = v.run.next.level;
+    const int now = (level.stage * kStageLevels + level.level) * 2 + v.run.next.rules.inOrder;
+    if (now == g_app->savedLevel) return;
+    g_app->savedLevel = now;            // once, even if the folder cannot be written to
+    const std::wstring ini = NextToUs(L"PegglePvP.ini");
+    const auto write = [&](const wchar_t* key, int n) {
+        WritePrivateProfileStringW(L"Host", key, std::to_wstring(n).c_str(), ini.c_str());
+    };
+    write(L"Stage", level.stage + 1);
+    write(L"Level", level.level + 1);
+    write(L"InOrder", v.run.next.rules.inOrder);
 }
 
 // Carries out what Match asked for. Match itself sends our board after the
@@ -154,12 +192,15 @@ void Apply() {
     if (act.convertBlue > 0) a.pendingConvert += act.convertBlue;
     a.pendingClear.insert(a.pendingClear.end(), act.clearPegs.begin(), act.clearPegs.end());
     for (const std::string& n : act.notices) Notice(n);
+    SaveLevel();
 }
 
 void Leave() {
     App& a = *g_app;
     if (a.net) {
         if (a.connected) {
+            a.match.OnLevelAborted();   // in 1v1 the other player wins; in co-op they play on
+            Apply();
             Message bye;
             bye.type = MsgType::Bye;
             a.net->Send(bye);
@@ -200,35 +241,45 @@ void Open(bool host, const ui::Commands& c) {
     Apply();
 }
 
-void StartMatch(const Rules& rules) {
+void StartMatch(LevelRef level, const Rules& rules) {
     App& a = *g_app;
     if (!a.connected) { Notice("Connect to another player first."); return; }
     if (!a.match.View().isHost) { Notice("Only the host can start the match."); return; }
-    LevelRef level;
-    if (!game::InLevel() || !game::CurrentLevel(level)) {
-        level = LevelRef();
-        Notice("Starting level 1-1. Open another level first to play that one.");
-    }
     level.seed = RandomSeed();
     a.match.HostStart(level, rules);
     Apply();
 }
 
 void HandleCommands() {
-    const ui::Commands c = ui::TakeCommands();
-    if (c.newCode) {                    // never logged
+    ui::Commands c = ui::TakeCommands();
+    const bool needsCode = c.host && c.localOnly && c.code.empty(); // anyone could reach a tunnel
+    if (c.newCode || needsCode) {       // never logged
         const std::string code = GenerateJoinCode();
-        if (code.empty()) Notice("Could not make a join code. Try again.");
-        else ui::SetCode(code);
+        if (code.empty()) { Notice("Could not make a join code. Try again."); c.host &= !needsCode; }
+        else { ui::SetCode(code); c.code = code; }
     }
     if (c.leave) { Leave(); Log("left"); }
     if (c.host) Open(true, c);
     else if (c.join) Open(false, c);
-    if (c.start) StartMatch(c.haveRules ? c.rules : Rules());
+    // The partner sees what the host has chosen: when they join, and after every change.
+    const MatchView& v = g_app->match.View();
+    if (g_app->connected && v.isHost && (c.pick || (v.phase == Phase::Lobby && !v.run.planned))) {
+        LevelRef level = c.level;
+        level.seed = RandomSeed();
+        g_app->match.HostPick(level, c.rules);
+        Apply();
+    }
+    if (c.start) StartMatch(c.level, c.haveRules ? c.rules : Rules());
     if (c.rematch && g_app->connected) {
         g_app->match.RequestRematch();
         Apply();
     }
+}
+
+// Once the partner's shot is over, their board has arrived and pendingClear takes over.
+void FollowPartner() {
+    const MatchView& v = g_app->match.View();
+    g_app->taken.Follow(Coop() && v.theyShooting ? static_cast<uint32_t>(v.theirShots) : 0);
 }
 
 void HandleNetwork() {
@@ -240,14 +291,20 @@ void HandleNetwork() {
         a.match.OnConnected();
         Apply();
     }
-    // Read everything that arrived, even if the connection has just closed.
+    // Read everything that arrived, even if the connection has just closed. If it became ready
+    // only after we looked, wait a frame: Match has to hear of the connection first.
+    const bool early = !a.connected && now != NetState::Closed && now != NetState::Failed;
     Message m;
-    for (int i = 0; i < 64 && a.net->Poll(m); ++i) {
+    for (int i = 0; i < 64 && !early && a.net->Poll(m); ++i) {
         if (m.type == MsgType::Flight) {
-            if (Coop() && a.match.View().phase == Phase::Playing) a.partner.Add(m.flight, g_now());
+            if (Coop() && a.match.View().phase == Phase::Playing) {
+                a.partner.Add(m.flight, g_now());
+                a.taken.Add(m.flight, a.match.View().mine.pegs.size());
+            }
         } else {
             a.match.OnMessage(m);
             Apply();
+            FollowPartner();
         }
         m = Message();
     }
@@ -262,9 +319,9 @@ void HandleNetwork() {
         ResetRound();
         return;
     }
-    // The same in co-op, but there the player finishes the level alone.
+    // The same, but in co-op the player finishes the level alone, and a result stays.
     if (a.connected && a.match.View().linkLost) {
-        Log("the partner left, playing on alone");
+        Log("the other player left, but the level stays");
         a.net->Close();
         a.net.reset();
         a.connected = false;
@@ -278,7 +335,7 @@ void HandleNetwork() {
     if (a.connected) {
         a.connected = false;
         a.match.OnDisconnected();
-        if (a.match.View().linkLost) Log("connection lost, playing on alone");
+        if (a.match.View().linkLost) Log("connection lost, but the level stays");
         else ResetRound();
         Apply();
     } else {
@@ -337,6 +394,11 @@ void HandleGameEvent(const GameEvent& e) {
         a.shotAt = g_now();
         a.lastStep = 0;
         a.ballsOut = false;
+        a.told.clear();
+        if (Coop()) {
+            BoardState now;
+            if (game::ReadBoard(now)) for (const Peg& p : now.pegs) a.told.push_back(p.cleared);
+        }
         break;
     case GameEvent::ShotFinished: a.shotInPlay = false; a.match.OnShotFinished(e.shot); break;
     case GameEvent::BoardCleared: {     // last orange peg hit; the shot is still running
@@ -396,7 +458,8 @@ void HandleLevelStart() {
     if (++a.loadTries < kLoadRetryFrames) return;
     Log("could not open the level");
     a.wantLevel = false;
-    a.match.OnLoadFailed("Peggle could not open that level. Try another one.");
+    a.match.OnLoadFailed(game::HasPlayer() ? "Peggle could not open that level. Try another one."
+                                           : "Create a player name in Peggle first, then try again.");
     Apply();
 }
 
@@ -438,7 +501,8 @@ void HandleRound() {
             }
         }
     }
-    if (goodbyeOver && !a.matchMode) a.match = Match(); // take the banner down
+    // Take the banner down, unless it says something the player has to act on.
+    if (goodbyeOver && !a.matchMode && a.match.View().end != End::Refused) a.match = Match();
 }
 
 void HandleAttacks() {
@@ -473,8 +537,22 @@ void HandleCoop() {
     if (a.match.View().phase == Phase::Playing) game::SetSharedBalls(a.match.View().pool);
 }
 
-// Co-op: shows the partner our moving balls. The last message of a shot has no balls,
-// so that they disappear at once on the other side.
+// Our ball has hit these pegs since the last call.
+std::vector<uint16_t> NewHits() {
+    App& a = *g_app;
+    std::vector<uint16_t> hits;
+    BoardState now;
+    if (a.told.empty() || !game::ReadBoard(now) || now.pegs.size() != a.told.size()) return hits;
+    for (size_t i = 0; i < now.pegs.size() && hits.size() < kMaxFlightHits; ++i) {
+        if (!now.pegs[i].cleared || a.told[i]) continue;
+        a.told[i] = true;
+        hits.push_back(now.pegs[i].id);
+    }
+    return hits;
+}
+
+// Co-op: shows the partner our moving balls and, at once, the pegs they hit. The last
+// message of a shot has no balls, so that they disappear at once on the other side.
 void SendBalls() {
     App& a = *g_app;
     if (!Coop() || !a.net || !a.connected) return;
@@ -483,20 +561,25 @@ void SendBalls() {
     FlightStep step;
     step.ms = std::max(g_now() - a.shotAt, a.lastStep + 1);
     if (flying && step.ms - a.lastStep < kFlightStepMs) return;
-    if (flying) game::ReadBalls(step.balls);
-    if (step.balls.empty() && !a.ballsOut) return;      // not fired yet, or already told
+    if (flying) {
+        game::ReadBalls(step.balls);
+        a.flight.hits = NewHits();
+    }
+    if (step.balls.empty() && !a.ballsOut && a.flight.hits.empty()) return; // not fired yet, or already told
     a.ballsOut = !step.balls.empty();
     a.lastStep = step.ms;
     a.flight.steps.push_back(std::move(step));
-    if (a.ballsOut && a.flight.steps.size() < kFlightStepsPerMessage) return;
+    if (a.ballsOut && a.flight.hits.empty() && a.flight.steps.size() < kFlightStepsPerMessage) return;
     Message m;
     m.type = MsgType::Flight;
     m.flight = a.flight;
     a.flight.steps.clear();
+    a.flight.hits.clear();
     a.net->Send(m);
 }
 
-// The partner's balls, in their color, with a soft edge and a short trail.
+// The partner's balls, in their color, with a soft edge and a short trail. Pegs they have
+// hit get their color too, until the pegs go away between our own shots.
 void DrawPartnerBalls(void* graphics) {
     App& a = *g_app;
     const MatchView& v = a.match.View();
@@ -512,6 +595,15 @@ void DrawPartnerBalls(void* graphics) {
         game::FillRect(graphics, x, y + cut, cut, size - 2 * cut, alpha << 24 | color);
         game::FillRect(graphics, x + size - cut, y + cut, cut, size - 2 * cut, alpha << 24 | color);
     };
+    BoardState board;                   // read now, because pegs can move
+    if ((!a.taken.Pegs().empty() || !a.pendingClear.empty()) && game::ReadBoard(board)) {
+        for (const Peg& p : board.pegs) {
+            if (p.cleared || (!a.taken.Has(p.id) &&
+                std::find(a.pendingClear.begin(), a.pendingClear.end(), p.id) == a.pendingClear.end())) continue;
+            dot({p.x, p.y}, 34, 0x58);
+            dot({p.x, p.y}, 24, 0xD0);
+        }
+    }
     for (const PartnerBall::Ball& b : a.partner.At(g_now())) {
         for (size_t i = b.trail.size(); i-- > 1;)
             dot(b.trail[i], 13 - static_cast<int>(i), static_cast<uint32_t>(0x70 - 0x10 * i));
@@ -575,7 +667,8 @@ void OnFrame() {
             if (HWND w = FindGameWindow()) {
                 ui::Init(w);
                 a.uiReady = true;
-                Notice("1v1 mod loaded. Press F8 for the menu.");
+                LoadLevel();
+                Notice("Multiplayer mod loaded. Press F8 for the menu.");
             }
         }
         if (!a.uiReady) return;
@@ -583,6 +676,7 @@ void OnFrame() {
         // Otherwise the answer could say that no ball is in play here when one is.
         if (Coop()) HandleGameEvents();
         HandleNetwork();
+        FollowPartner();
         HandleCommands();
         HandleGameEvents();
         HandleLevelStart();
@@ -628,7 +722,7 @@ DWORD WINAPI Start(void*) {
     bool ok = false;
     try {
         OpenLog();
-        Log("Peggle 1v1 mod, protocol %u", static_cast<unsigned>(kProtocolVersion));
+        Log("Peggle multiplayer mod, version %u", static_cast<unsigned>(kProtocolVersion));
         // Stay loaded for good: the hooks point into this DLL.
         HMODULE pinned = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
