@@ -108,6 +108,22 @@ source. Run this in the `mod` folder:
 short instructions and the MinHook licence inside. It also prints the zip's SHA-256, which you can
 compare with `Get-FileHash PegglePvP.zip` on another PC to check that it has the same file.
 
+### Check a download
+
+[GitHub builds the mod](../.github/workflows/build.yml) from the source in this repository and signs a
+statement that says which commit each file came from. If a release was built that way, the
+[GitHub CLI](https://cli.github.com) confirms it:
+
+```powershell
+gh attestation verify PegglePvP.zip --repo f3shqt/pegglemultiplayer
+```
+
+Releases up to v0.3.0 were built on a PC and have no such statement. This shows where a file comes from,
+not that it is safe: for that, read the source.
+
+The same source, MinHook commit, compiler and Windows SDK give the same programs, byte for byte. The
+workflow file has the MinHook commit, and its log has the versions and the SHA-256 of each file.
+
 ### Practice bot
 
 The build also makes `dist\PeggleBot.exe`, which plays against you or with you on your own PC. In the

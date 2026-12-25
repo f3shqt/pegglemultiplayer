@@ -1,0 +1,30 @@
+// Shown under Properties > Details. CMake fills in the names and the version.
+#include <winver.h>
+
+1 VERSIONINFO
+FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE @FILE_TYPE@
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Peggle Multiplayer (unofficial mod)"
+            VALUE "FileDescription", "@FILE_DESCRIPTION@"
+            VALUE "FileVersion", "@PROJECT_VERSION@"
+            VALUE "InternalName", "@FILE_NAME@"
+            VALUE "OriginalFilename", "@FILE_NAME@"
+            VALUE "ProductName", "Peggle Multiplayer"
+            VALUE "ProductVersion", "@PROJECT_VERSION@"
+            VALUE "Comments", "Not affiliated with PopCap Games or Electronic Arts. Source: https://github.com/f3shqt/pegglemultiplayer"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

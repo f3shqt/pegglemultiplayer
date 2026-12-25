@@ -149,6 +149,18 @@ int Fail(const char* text) {
     return 1;
 }
 
+// Looking at Peggle only takes read access. The rights to change it are asked for
+// once every check has passed, so a game that isn't supported is never opened with them.
+constexpr DWORD kLookAccess = PROCESS_VM_READ | SYNCHRONIZE;
+constexpr DWORD kLoadAccess = kLookAccess | PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
+                              PROCESS_VM_OPERATION | PROCESS_VM_WRITE; // what CreateRemoteThread needs
+
+int FailToOpen() {
+    return Fail(GetLastError() == ERROR_ACCESS_DENIED
+        ? "Windows blocked access to Peggle. If Peggle runs as administrator, run this launcher as administrator too."
+        : "Peggle closed, or that process does not exist.");
+}
+
 int LoadMod(HANDLE game, DWORD pid, const Mod& mod, const std::wstring& dll);
 
 int Run(DWORD pid, bool checkOnly) {
@@ -189,13 +201,8 @@ int Run(DWORD pid, bool checkOnly) {
         pid = games[0];
     }
 
-    const DWORD access = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE |
-        (checkOnly ? 0 : PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION | PROCESS_VM_WRITE);
-    Handle game(OpenProcess(access, FALSE, pid));
-    if (!game)
-        return Fail(GetLastError() == ERROR_ACCESS_DENIED
-            ? "Windows blocked access to Peggle. If Peggle runs as administrator, run this launcher as administrator too."
-            : "Peggle closed, or that process does not exist.");
+    Handle game(OpenProcess(kLookAccess, FALSE, pid));
+    if (!game) return FailToOpen();
 
     // The window can take a moment to appear after the process starts.
     printf("Found Peggle. Checking its version...\n");
@@ -236,12 +243,16 @@ int Run(DWORD pid, bool checkOnly) {
         Sleep(1000);
     }
 
+    // While `game` is open, Windows doesn't give its process number to another program.
+    Handle target(OpenProcess(kLoadAccess, FALSE, pid));
+    if (!target) return FailToOpen();
+
     // The version was checked before anything was loaded: the first mod changes the
     // code that the signatures look at.
     int result = 0;
     for (const Mod* m : mods) {
         printf("Loading the %s...\n", m->name);
-        if (LoadMod(game.h, pid, *m, folder + m->dll) != 0) result = 1;
+        if (LoadMod(target.h, pid, *m, folder + m->dll) != 0) result = 1;
         if (WaitForSingleObject(game.h, 0) == WAIT_OBJECT_0) return 1;
     }
     return result;

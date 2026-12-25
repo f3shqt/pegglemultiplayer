@@ -98,10 +98,20 @@ if ($problems) {
     throw "No zip was made:`n  $($problems -join "`n  ")$old"
 }
 
+# The files get the date of the commit, not of the build, so that the same files make the same zip.
+$date = if (Get-Command git -ErrorAction SilentlyContinue) { & git -C $PSScriptRoot log -1 --format=%cI }
+if ($date) { $date = [DateTimeOffset]::Parse($date).ToUniversalTime() }
+else {
+    Write-Warning 'This is not a git clone, so the zip gets the date of today and a SHA-256 of its own.'
+    $date = [DateTimeOffset]::UtcNow
+}
+
 $memory = New-Object IO.MemoryStream
 $archive = New-Object IO.Compression.ZipArchive($memory, [IO.Compression.ZipArchiveMode]::Create, $true)
 foreach ($f in $files) {
-    $stream = $archive.CreateEntry("PegglePvP/$($f.Name)", [IO.Compression.CompressionLevel]::Optimal).Open()
+    $entry = $archive.CreateEntry("PegglePvP/$($f.Name)", [IO.Compression.CompressionLevel]::Optimal)
+    $entry.LastWriteTime = $date
+    $stream = $entry.Open()
     $stream.Write($f.Bytes, 0, $f.Bytes.Length)
     $stream.Dispose()
 }
