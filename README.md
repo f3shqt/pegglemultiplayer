@@ -3,7 +3,7 @@
 This is a mod for Peggle Deluxe that lets two people play Peggle's Duel against each other online, each on
 their own PC. There is also a pool table in it, because why not. I made it for fun.
 
-<img src="docs/screenshots/duel.png" width="640" alt="A Duel on level 1-1 in Peggle. Bjorn has 11,510 points and 5 balls left, Splork has 0 points and 6 balls and is about to shoot.">
+<img src="docs/screenshots/duel.png" width="640" alt="A Duel on level 1-1 against a bot. The player has 17,900 points, the bot 16,355, and both have 2 balls left. It is the player's turn.">
 
 **Duel** is the one that is already in Peggle, with its rules: 6 balls each, one shot after the other, on the
 same board. When it is your friend's turn you see their cannon move and their ball fall. One thing is
@@ -15,12 +15,10 @@ and picks one of 21 effects, such as Lights Out, Bumper Cars or Twin Cannons. Wi
 every round, every turn or every ball, with up to 8 wheels at once, and the effects can stack. 8 wheels are
 not meant to be fair.
 
-<img src="docs/screenshots/lobby.png" width="420" alt="The Duel lobby: the two players, the game, the switch for Chaos Mode, the characters, the level and the Ready to play button.">
+<img src="docs/screenshots/chaos.png" width="360" alt="The wheel of Chaos Mode before a Duel. It has stopped at Fever Rush: the last five orange pegs count triple.">
 
 **8-ball pool** is on a table inside Peggle, with orange and blue balls. The first ball you pot after the
 break gives you your color. Pot all of yours, then the 8-ball.
-
-<img src="docs/screenshots/pool.png" width="640" alt="The pool table. It is the player's turn, with 30 seconds on the clock. The player has blue and the opponent has orange.">
 
 ## What you need
 
@@ -46,9 +44,6 @@ a lot of malware does. I can't prove to you from here that this one is harmless.
 
 - Don't switch your antivirus off for this mod, and don't make an exception for it. If it blocks or removes a
   file, leave it at that.
-- Some scanners flagged the launcher of an older version, v0.3.1:
-  [14 of 70 on VirusTotal](https://www.virustotal.com/gui/file/bb476138d843ff429ca44306afcd464e9f4692fd23827d11eed9ad23c3ba984f),
-  including Microsoft. Expect the same of this one.
 - If you aren't sure about the files, don't run them. The source is all here: look through it yourself, or
   [build it yourself](mod/README.md#build). You can also
   [check that your download was built from it](mod/README.md#check-a-download).
@@ -59,6 +54,8 @@ a lot of malware does. I can't prove to you from here that this one is harmless.
 
 Click **Play the bot**, choose how good it should be and click **Start**. It plays Duel, with or without
 Chaos Mode, and pool. It needs no internet.
+
+<img src="docs/screenshots/lobby.png" width="420" alt="The Duel lobby with the bot: the two players, the game, the switch for Chaos Mode, the character, the level, who shoots first, the rules and the Ready to play button.">
 
 ### With ngrok
 
