@@ -3,8 +3,8 @@
 // Addresses are absolute: the game has no ASLR and always loads at 0x400000.
 // Install() checks the bytes of every function used here before hooking any.
 //
-// "Owned" below means a board that StartLevel() created. Only owned boards get
-// match rules and profile protection; every other board is left alone.
+// "Owned" below means a board that StartDuel() created. Only owned boards get its
+// rules and profile protection; every other board is left alone.
 #define NOMINMAX
 #include <windows.h>
 #undef DrawText
@@ -12,13 +12,17 @@
 #include <MinHook.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <random>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "duel_hooks.h"
+#include "meter.h"
 #include "pvp.h"
+#include "widescreen.h"
 
 namespace pvp {
 namespace game {
@@ -47,13 +51,19 @@ constexpr uint32_t kFont = 0x64FFFC;        // FONT_OVERLOAD12OUTLINE
 constexpr uint32_t kColorBlind = 0x650A55;  // bool: use the pegs with symbols
 constexpr uint32_t kClickSound = 0x6502C4;  // SOUND_BUTTON1
 constexpr uint32_t kMainMenuVtable = 0x5FA4FC;
+constexpr uint32_t kLevelInfoVtable = 0x5E0D4C;
 constexpr uint32_t kDuelPicture = 0x650154; // IMAGE_MM_DUEL, used by that button only
 constexpr uint32_t kMenuPanel = 0x650518;   // IMAGE_MM_RIGHT, with all four words painted on it
+constexpr uint32_t kLastCharacters = 0x649004;  // int[2]: not drawn again by "random"
+constexpr uint32_t kLastStarter = 0x649C30; // who began the last Duel, and how often in a row
+constexpr uint32_t kStarterRuns = 0x650A3C;
 constexpr uint32_t kDuelFont = 0x64FFA4;    // FONT_OVERLOAD24: the letters of that picture, without outline
 
 // Hooked.
 constexpr uint32_t kUpdateFrames = 0x42D2D0;
 constexpr uint32_t kDrawScreen = 0x5484A0;
+constexpr uint32_t kShowPlace = 0x4DEE58;   // in 4DED10, which shows the picture: call [ClientToScreen]
+constexpr uint32_t kClientToScreen = 0x5D22BC;
 constexpr uint32_t kFlushOverlays = 0x5482E0;
 constexpr uint32_t kLostFocus = 0x408470;
 constexpr uint32_t kGotFocus = 0x430680;
@@ -70,10 +80,8 @@ constexpr uint32_t kBoardButton = 0x425F00;
 constexpr uint32_t kBoardChar = 0x42DF70;
 constexpr uint32_t kBeginTurn2 = 0x44B5B0;
 constexpr uint32_t kBeginShot = 0x46AC70;
-constexpr uint32_t kPegHit = 0x46F480;
-constexpr uint32_t kStartFever = 0x458AE0;
-constexpr uint32_t kUpdatePostShot = 0x471030;
-constexpr uint32_t kCoinFlip = 0x4373F0;
+constexpr uint32_t kFinishTurn = 0x46E880;
+constexpr uint32_t kEndShot = 0x470A50;
 constexpr uint32_t kDoLevelDone = 0x46A9C0;
 constexpr uint32_t kUpdateLevelDone = 0x46CE00;
 constexpr uint32_t kUpdateFiring = 0x46D630;
@@ -83,12 +91,14 @@ constexpr uint32_t kTutorial = 0x46A370;
 constexpr uint32_t kShowBoard = 0x42F860;
 constexpr uint32_t kDoToMenu = 0x42D7A0;
 constexpr uint32_t kSetState = 0x436FB0;
+constexpr uint32_t kFillTube = 0x457870;            // panel: (balls), at once
+constexpr uint32_t kDropIntoTube = 0x45C860;        // panel: (balls), one after another
+constexpr uint32_t kShowScores = 0x4482D0;          // panel
+constexpr uint32_t kSetText = 0x40CEA0;
 constexpr uint32_t kSeedRng = 0x4FB640;
 constexpr uint32_t kAssignPegPtr = 0x476F70;
 constexpr uint32_t kPegEffect = 0x476670;
 constexpr uint32_t kSetPegType = 0x479870;
-constexpr uint32_t kSetInsert = 0x41D610;
-constexpr uint32_t kSetErase = 0x448E60;
 constexpr uint32_t kGraphicsCopy = 0x4DD1C0;
 constexpr uint32_t kGraphicsDtor = 0x4DD310;
 constexpr uint32_t kSetFont = 0x4CC9D0;
@@ -109,14 +119,11 @@ constexpr uint32_t kMenuDepress = 0x4AFD20;
 constexpr uint32_t kDrawButton = 0x5469E0;
 
 // LogicMgr states.
-enum State { PreShot = 1, TotalMiss = 4, LevelDone = 5, PostPostShot = 6, CharacterDialog = 9 };
+enum State { PreShot = 1, LevelDone = 5, CharacterDialog = 9 };
 // PegInfo types.
 enum { Blue = 1, Orange = 2, Purple = 3, Green = 4 };
 
-constexpr int kQuickPlay = 2;
-// Bjorn (Super Guide): it only shows the player's own next shots, so it needs
-// nothing synchronized and adds no balls, timers or random hits.
-constexpr int kMatchCharacter = 0;
+constexpr int kDuel = 3;
 constexpr int kLastLevelProgress = 54;      // 11 stages of 5: everything is unlocked
 constexpr int kLastLayer = 0x7FFFFFFF;
 
@@ -125,6 +132,7 @@ constexpr size_t kSignatureSize = 16;
 const Signature kSignatures[] = {
     {kUpdateFrames, "\x56\x8B\xF1\xE8\xE8\x77\x0F\x00\x8B\x86\x84\x04\x00\x00\x99\xB9"},
     {kDrawScreen, "\x55\x8B\xEC\x6A\xFF\x68\x51\xE7\x5C\x00\x64\xA1\x00\x00\x00\x00"},
+    {kShowPlace, "\xFF\x15\xBC\x22\x5D\x00\x8B\x55\xA4\x8B\x45\xA0\x52\x50\x8D\x4D"},
     {kFlushOverlays, "\x55\x8B\xEC\x6A\xFF\x68\x08\xE7\x5C\x00\x64\xA1\x00\x00\x00\x00"},
     {kLostFocus, "\x56\x8B\xF1\xE8\x08\x22\x12\x00\x8B\x86\xB8\x07\x00\x00\x85\xC0"},
     {kGotFocus, "\x56\x8B\xF1\xE8\xF8\x9F\x0F\x00\x83\xBE\xBC\x07\x00\x00\x00\x74"},
@@ -141,10 +149,11 @@ const Signature kSignatures[] = {
     {kBoardButton, "\x55\x8B\xEC\x56\x8B\xF1\x83\xBE\x80\x00\x00\x00\x00\x75\x71\x8B"},
     {kBeginTurn2, "\x53\x56\x8B\xF1\x33\xDB\x38\x9E\xF5\x00\x00\x00\x74\x09\x53\xE8"},
     {kBeginShot, "\x55\x8B\xEC\x83\xEC\x24\x53\x56\x8B\xF1\x57\x6A\x02\xC6\x86\xA8"},
-    {kPegHit, "\x55\x8B\xEC\x6A\xFF\x68\x58\x33\x5C\x00\x64\xA1\x00\x00\x00\x00"},
-    {kStartFever, "\x55\x8B\xEC\x51\x56\x8B\xF1\x80\xBE\xF6\x00\x00\x00\x00\x0F\x85"},
-    {kUpdatePostShot, "\x55\x8B\xEC\x6A\xFF\x68\x50\x34\x5C\x00\x64\xA1\x00\x00\x00\x00"},
-    {kCoinFlip, "\x56\x8B\xF1\x8B\x86\x28\x01\x00\x00\x8B\x96\x04\x01\x00\x00\x33"},
+    {kFinishTurn, "\x55\x8B\xEC\x83\xEC\x08\x53\x56\x8B\xF1\x8B\x86\x04\x01\x00\x00"},
+    {kEndShot, "\x55\x8B\xEC\x6A\xFF\x68\x0B\x34\x5C\x00\x64\xA1\x00\x00\x00\x00"},
+    {kFillTube, "\x55\x8B\xEC\x51\x53\x56\x57\x8B\x7D\x08\x33\xC0\x8B\xD9\x50\x50"},
+    {kDropIntoTube, "\x55\x8B\xEC\x83\xEC\x18\x56\x8D\xB1\x64\x01\x00\x00\xC6\x81\x60"},
+    {kShowScores, "\x8B\x41\x08\x8B\x80\x54\x01\x00\x00\x8B\x90\x74\x01\x00\x00\x89"},
     {kDoLevelDone, "\x55\x8B\xEC\x6A\xFF\x68\x18\x6F\x5C\x00\x64\xA1\x00\x00\x00\x00"},
     {kUpdateLevelDone, "\x55\x8B\xEC\x6A\xFF\x68\x18\x6F\x5C\x00\x64\xA1\x00\x00\x00\x00"},
     {kUpdateFiring, "\x55\x8B\xEC\x6A\xFF\x68\xC8\x31\x5C\x00\x64\xA1\x00\x00\x00\x00"},
@@ -152,12 +161,11 @@ const Signature kSignatures[] = {
     {kShowBoard, "\x55\x8B\xEC\x6A\xFF\x68\x8B\x70\x5C\x00\x64\xA1\x00\x00\x00\x00"},
     {kDoToMenu, "\x56\x8B\xF1\x8B\x06\x8B\x90\x34\x01\x00\x00\x6A\x0D\xFF\xD2\x8B"},
     {kSetState, "\x55\x8B\xEC\x8B\x45\x08\x89\x41\x04\xC7\x41\x08\x00\x00\x00\x00"},
+    {kSetText, "\x55\x8B\xEC\x53\x56\x8B\xF1\x8B\x4E\x18\x83\xF9\x10\x57\x8D\x5E"},
     {kSeedRng, "\x55\x8B\xEC\x8B\x45\x08\x85\xC0\x75\x05\xB8\x05\x11\x00\x00\x89"},
     {kAssignPegPtr, "\x55\x8B\xEC\x53\x56\x8B\xD9\x8B\x33\x57\x8B\x7D\x08\x3B\xF7\x74"},
     {kPegEffect, "\x55\x8B\xEC\x8B\x45\x08\xC7\x41\x20\x01\x00\x00\x00\x89\x41\x24"},
     {kSetPegType, "\x55\x8B\xEC\x8B\x81\xD0\x00\x00\x00\x85\xC0\x74\x0F\x8B\x55\x08"},
-    {kSetInsert, "\x55\x8B\xEC\x83\xEC\x0C\x53\x8B\x5D\x0C\x56\x57\x8B\xF9\x8B\x77"},
-    {kSetErase, "\x55\x8B\xEC\x83\xEC\x10\x8B\x45\x08\x53\x56\x57\x8B\xF1\x50\x8D"},
     {kGraphicsCopy, "\x55\x8B\xEC\x53\x56\x57\x8B\xF9\x8D\x77\x04\x33\xC0\x8D\x4E\x2C"},
     {kGraphicsDtor, "\xC7\x01\x5C\xDE\x60\x00\x83\xC1\x5C\xE9\x72\x1E\xF6\xFF\xCC\xCC"},
     {kSetFont, "\x55\x8B\xEC\x8B\x45\x08\x89\x41\x40\x5D\xC2\x04\x00\xCC\xCC\xCC"},
@@ -177,19 +185,14 @@ const Signature kSignatures[] = {
 
 // ------------------------------------------------------------- mod state (main thread)
 Events g_events;
-bool g_matchMode = false;
-bool g_inputLocked = false;
-bool g_starting = false;        // inside StartLevel's ShowBoard call
-void* g_own = nullptr;          // Board* made by StartLevel, compared but never trusted
-bool g_abortSent = false;
+bool g_starting = false;        // inside StartDuel's ShowBoard call
+void* g_own = nullptr;          // Board* made by StartDuel, compared but never trusted
 bool g_skippedLostFocus = false;
 uint32_t g_seed = 0;
-uint32_t g_purpleMoves = 0;
+DuelRules g_rules;
+bool g_duel = false;            // our board is there, with g_rules
 
 void* g_loadingLogic = nullptr; // LogicMgr* between InitLevel and its first turn
-bool g_shotOpen = false;
-ShotResult g_shot;
-bool g_clearedSent = false;     // once per level
 
 bool g_drewOverlay = false;
 unsigned g_drawCalls = 0;
@@ -205,7 +208,7 @@ void* Logic() {
     void* board = Board();
     return board ? At<void*>(board, 0x154) : nullptr;
 }
-bool Owned(void* board) { return board && (g_starting || board == g_own); }
+bool Owned(void* board) { return g_duel && board && (g_starting || board == g_own); }
 bool OwnedLogic(void* logic) { return Owned(At<void*>(logic, 0x104)); }
 bool Replaying(void* logic) { return At<uint8_t>(logic, 0xF5) != 0; }
 int StateOf(void* logic) { return At<int>(logic, 4); }
@@ -246,31 +249,6 @@ void ProtectProfile(void* board) {
     At<uint8_t>(board, 0x11F) = 1;  // shot statistics already counted
 }
 
-bool ReadBoardFrom(void* logic, BoardState& out) {
-    if (!logic || At<int>(logic, 0x348) <= 0) return false;
-    out.pegs.clear();
-    ForEachPeg(logic, [&](uint16_t id, void* peg, void* info) {
-        Peg p;
-        p.id = id;
-        switch (At<int>(info, 0x10)) {
-        case Orange: p.type = PegType::Orange; break;
-        case Purple: p.type = PegType::Purple; break;
-        case Green: p.type = PegType::Green; break;
-        default: p.type = PegType::Blue; break;
-        }
-        p.cleared = Cleared(peg, info);
-        float xy[2] = {0, 0};
-        Position(peg, xy);
-        p.x = xy[0];
-        p.y = xy[1];
-        out.pegs.push_back(p);
-    });
-    out.orangeLeft = At<int>(logic, 0x360);
-    out.ballsLeft = At<int>(logic, 0x17C);
-    out.score = At<int>(logic, 0x174);
-    return true;
-}
-
 // Our C++ exceptions must never unwind through the game's frames.
 template <class F> void NoThrow(F f) noexcept {
     try { f(); } catch (...) {}
@@ -279,35 +257,21 @@ void Fire(void (*event)()) noexcept {
     if (event) NoThrow(event);
 }
 
-void ReportAbort() {
-    if (g_abortSent) return;
-    g_abortSent = true;
-    Fire(g_events.onLevelAborted);
-}
-
-void ReportCleared() {
-    if (g_clearedSent) return;
-    g_clearedSent = true;
-    Fire(g_events.onBoardCleared);
-}
-
-void FinishShot(void* logic) {
-    if (!g_shotOpen) return;
-    g_shotOpen = false;
-    NoThrow([&] {
-        ReadBoardFrom(logic, g_shot.after);
-        if (g_events.onShotFinished) g_events.onShotFinished(g_shot);
-    });
-}
-
 // ------------------------------------------------------------- hooks: frame and drawing
 void(__fastcall* oUpdateFrames)(void*, void*);
 void __fastcall hUpdateFrames(void* app, void*) {
+    // A minimized game stands still. The other player of a Duel should not have to wait.
+    uint8_t& minimized = At<uint8_t>(app, 0x4CF);
+    const uint8_t was = Owned(Board()) ? std::exchange(minimized, uint8_t(0)) : uint8_t(0);
+    meter::Time tick(meter::Tick);
     oUpdateFrames(app, nullptr);
-    if (g_own && Board() != g_own) {    // the player left the match level
+    meter::Time ours(meter::Ours);
+    if (was && !minimized) minimized = was;
+    if (g_own && Board() != g_own) {    // the player left it
         g_own = nullptr;
-        if (g_matchMode) ReportAbort();
+        if (std::exchange(g_duel, false)) Fire(g_rules.closed);
     }
+    if (g_own && g_duel) Fire(g_rules.frame);
     Fire(g_events.onFrame);
 }
 
@@ -318,12 +282,47 @@ bool __fastcall hDrawScreen(void* widgets, void*) {
     static DWORD lastProbe = 0;
     if (g_events.onDraw) {
         const DWORD now = GetTickCount();
-        if (g_drewOverlay || now - lastProbe >= 100) {
+        void* app = App();
+        const bool minimized = app && IsIconic(At<HWND>(app, 0x350));       // nobody would see it
+        if (!minimized && (g_drewOverlay || now - lastProbe >= 100)) {
             lastProbe = now;
             Call(kMarkAllDirty, widgets);
         }
     }
-    return oDrawScreen(widgets, nullptr);
+    meter::Time drawing(meter::Drawing);
+    const bool drew = oDrawScreen(widgets, nullptr);
+    if (drew) meter::g_meter.Picture();
+    else meter::g_meter.NothingNew();
+    return drew;
+}
+
+// In full screen the game fills the bars beside its picture itself, from the picture's edge to the
+// edge of the screen. It asks the window where the picture is, and a minimized one is at -32000: the
+// bar then begins 30000 pixels to the left, and the game writes in front of the screen's memory. The
+// window can get there at any time, another program moves it, so the answer itself is looked at.
+bool PictureFits(int origin, int left, int width, int screen) {
+    return origin > -30000 && origin + left >= 0 && origin + left + width <= screen;
+}
+BOOL __stdcall WindowPlace(HWND window, POINT* p) {
+    const BOOL ok = (*reinterpret_cast<BOOL(__stdcall**)(HWND, POINT*)>(kClientToScreen))(window, p);
+    void* app = App();
+    void* dd = app ? At<void*>(app, 0x36C) : nullptr;
+    if (!dd || At<uint8_t>(dd, 0xCE4) || !At<uint8_t>(dd, 0x9C)) return ok;     // in a window, or without bars
+    if (!PictureFits(p->x, At<int>(dd, 0xB0), At<int>(dd, 0xB8), At<int>(dd, 0xA0))) *p = {0, 0};   // full screen begins there
+    return ok;
+}
+const void* g_windowPlace = reinterpret_cast<const void*>(&WindowPlace);
+bool SetShowPlace(bool ours) {
+    const uint32_t mine = reinterpret_cast<uint32_t>(&g_windowPlace);
+    const uint32_t from = ours ? kClientToScreen : mine, to = ours ? mine : kClientToScreen;
+    auto* at = reinterpret_cast<uint8_t*>(kShowPlace);
+    if (at[0] != 0xFF || at[1] != 0x15 || memcmp(at + 2, &from, 4) != 0) return false;
+    DWORD was;
+    if (!VirtualProtect(at + 2, 4, PAGE_EXECUTE_READWRITE, &was)) return false;
+    memcpy(at + 2, &to, 4);
+    VirtualProtect(at + 2, 4, was, &was);
+    FlushInstructionCache(GetCurrentProcess(), at, 6);
+    return true;
 }
 
 void(__fastcall* oFlushOverlays)(void*, void*, int);
@@ -331,6 +330,7 @@ void __fastcall hFlushOverlays(void* widgets, void*, int layer) {
     oFlushOverlays(widgets, nullptr, layer);
     void* current = At<void*>(widgets, 0x58);
     if (layer != kLastLayer || !current || !g_events.onDraw) return;
+    meter::Time ours(meter::Ours);
     alignas(8) uint8_t copy[0x80] = {};     // Sexy::Graphics is 0x68 bytes
     Call<void*>(kGraphicsCopy, copy, static_cast<const void*>(current));
     Call(kSetDrawMode, copy, 0);
@@ -341,7 +341,7 @@ void __fastcall hFlushOverlays(void* widgets, void*, int layer) {
 }
 
 // ------------------------------------------------------------- hooks: focus
-// Losing focus pauses the board. In a match it must keep running, and the
+// Losing focus pauses the board. Ours must keep running, and the
 // matching GotFocus must not undo a pause that an open dialog asked for.
 void(__fastcall* oLostFocus)(void*, void*);
 void __fastcall hLostFocus(void* app, void*) {
@@ -356,32 +356,58 @@ void __fastcall hGotFocus(void* app, void*) {
 }
 
 // ------------------------------------------------------------- hooks: level setup
+// The settings of a Duel, on a new board. The game has just given both players 6 balls and no points,
+// and says how many green pegs come after the first (+24): one is hit before the next appears.
+void ApplyRules(void* logic) {
+    void* board = At<void*>(logic, 0x104);
+    void* panel = At<void*>(board, 0x14C);
+    At<int>(logic, 0x24) = g_rules.greens > 1 ? g_rules.greens - 1 : 0;
+    if (g_rules.balls != At<int>(logic, 0x17C)) {
+        At<int>(logic, 0x17C) = At<int>(logic, 0x180) = g_rules.balls;
+        Call(kFillTube, panel, 0);
+        Call(kDropIntoTube, panel, g_rules.balls);
+    }
+    if (g_rules.points[0] || g_rules.points[1]) {
+        for (size_t p = 0; p < 2; ++p) At<int>(logic, 0x174 + 4 * p) = g_rules.points[p];
+        At<int>(board, 0xE0) = g_rules.points[0];   // the board's own copy of player 1's
+        Call(kShowScores, panel);
+    }
+}
+
 void(__fastcall* oInitLevel)(void*, void*, int, int, int);
 void __fastcall hInitLevel(void* logic, void*, int a, int b, int keepPegs) {
     const bool fresh = (keepPegs & 0xFF) == 0;
-    if (fresh) {
-        g_loadingLogic = logic;
-        g_shotOpen = g_clearedSent = false;
-    }
+    if (fresh) g_loadingLogic = logic;
     if (!fresh || !OwnedLogic(logic)) return oInitLevel(logic, nullptr, a, b, keepPegs);
     // hPickOrange seeds the shared generator; give the game its own state back
     // afterwards so later luck (such as the coin flip) stays random.
     uint8_t saved[kRngSize];
     void* rng = reinterpret_cast<void*>(kRng);
     memcpy(saved, rng, kRngSize);
-    g_purpleMoves = 0;
+    int& last = *reinterpret_cast<int*>(kLastStarter);
+    int& runs = *reinterpret_cast<int*>(kStarterRuns);
+    const int lastBefore = last, runsBefore = runs;
+    last = 1 - g_rules.first;               // nobody begins twice in a row, whatever the dice say
+    runs = 1;
     oInitLevel(logic, nullptr, a, b, keepPegs);
+    last = lastBefore;
+    runs = runsBefore;
+    At<uint8_t>(logic, 0x21) = 1;           // the rules have been shown: they would wait for a click
+    ApplyRules(logic);
     memcpy(rng, saved, kRngSize);
 }
 
 void(__fastcall* oPickOrange)(void*, void*);
 void __fastcall hPickOrange(void* logic, void*) {
-    if (OwnedLogic(logic)) Call(kSeedRng, reinterpret_cast<void*>(kRng), g_seed);
+    if (OwnedLogic(logic)) {
+        Call(kSeedRng, reinterpret_cast<void*>(kRng), g_seed);
+        if (const int oranges = g_rules.oranges ? g_rules.oranges() : 0) At<int>(logic, 0x130) = oranges;
+    }
     oPickOrange(logic, nullptr);
 }
 
 // The game picks purple and green from a set sorted by memory address, which
-// differs between PCs, so in a match pick them in level order instead.
+// differs between PCs, so on our board pick them in level order instead.
 void(__fastcall* oPickPurple)(void*, void*);
 void __fastcall hPickPurple(void* logic, void*) {
     if (!OwnedLogic(logic)) return oPickPurple(logic, nullptr);
@@ -394,7 +420,7 @@ void __fastcall hPickPurple(void* logic, void*) {
             if (info && At<int>(info, 0x10) == Purple && !At<uint8_t>(info, 0x14))
                 Call(kSetPegType, current, static_cast<int>(Blue));
         }
-        std::mt19937 rng(g_seed ^ (0x50555250u + 0x9E3779B9u * g_purpleMoves++));
+        std::mt19937 rng(g_rules.draw(Purple));
         void* peg = blue[rng() % blue.size()];
         Call<void*>(kAssignPegPtr, &current, peg);
         Call(kSetPegType, peg, static_cast<int>(Purple));
@@ -405,9 +431,15 @@ void __fastcall hPickPurple(void* logic, void*) {
 void(__fastcall* oPickGreen)(void*, void*);
 void __fastcall hPickGreen(void* logic, void*) {
     if (!OwnedLogic(logic)) return oPickGreen(logic, nullptr);
+    if (g_rules.greens < 1) return;
     NoThrow([&] {
-        constexpr float kLowest = 370.0f, kApart = 150.0f;  // the game's own limits
+        constexpr float kLowest = 370.0f;   // the game's own limit
         const std::vector<void*> blue = BluePegs(logic);
+        bool there = false;                 // one at a time
+        ForEachPeg(logic, [&](uint16_t, void* peg, void* info) {
+            there |= At<int>(info, 0x10) == Green && !Cleared(peg, info);
+        });
+        if (there) return;
         std::vector<void*> pool;
         for (void* peg : blue) {
             float xy[2] = {0, 0};
@@ -417,21 +449,11 @@ void __fastcall hPickGreen(void* logic, void*) {
         if (pool.empty())
             for (void* peg : blue)
                 if (At<uint8_t>(At<void*>(peg, 0xD0), 0x15)) pool.push_back(peg);
-        std::mt19937 rng(g_seed ^ 0x4752454Eu);
+        std::mt19937 rng(g_rules.draw(Green));
         Shuffle(pool, rng);
         if (pool.empty()) return;
-        void* first = pool[0];
-        void* second = pool.size() > 1 ? pool[1] : nullptr;
-        float a[2] = {0, 0};
-        Position(first, a);
-        for (size_t i = 1; i < pool.size(); ++i) {
-            float b[2] = {0, 0};
-            Position(pool[i], b);
-            const float dx = a[0] - b[0], dy = a[1] - b[1];
-            if (dx * dx + dy * dy >= kApart * kApart) { second = pool[i]; break; }
-        }
-        Call(kSetPegType, first, static_cast<int>(Green));
-        if (second) Call(kSetPegType, second, static_cast<int>(Green));
+        Call(kSetPegType, pool[0], static_cast<int>(Green));
+        if (StateOf(logic) != 0) Call(kPegEffect, At<void*>(pool[0], 0xD0), 2);
     });
 }
 
@@ -452,25 +474,40 @@ void __fastcall hCharacterPicker(void* logic, void*) {
     Call(kSetState, logic, static_cast<int>(CharacterDialog));
 }
 
+// Puts a value of the game back, however its function ends.
+struct Restore {
+    explicit Restore(int& v) : value(v), old(v) {}
+    ~Restore() { value = old; }
+    Restore(const Restore&) = delete;
+    Restore& operator=(const Restore&) = delete;
+    int& value;
+    const int old;
+};
+
+// The game takes the characters, the names and the computer opponent from the player's profile.
 void(__fastcall* oChooseCharacters)(void*, void*, int);
 void __fastcall hChooseCharacters(void* board, void*, int again) {
     void* player = At<void*>(At<void*>(board, 0xB0), 0x878);
     if (!Owned(board) || !player) return oChooseCharacters(board, nullptr, again);
-    const int one = At<int>(player, 0x40), two = At<int>(player, 0x44);
-    At<int>(player, 0x40) = At<int>(player, 0x44) = kMatchCharacter;
+    int* const last = reinterpret_cast<int*>(kLastCharacters);
+    const Restore one(At<int>(player, 0x40)), two(At<int>(player, 0x44)), computer(At<int>(player, 0x4C)),
+                  lastOne(last[0]), lastTwo(last[1]);
+    At<int>(player, 0x40) = g_rules.character[0];
+    At<int>(player, 0x44) = g_rules.character[1];
+    At<uint8_t>(player, 0x4C) = 0;
     oChooseCharacters(board, nullptr, again);
-    At<int>(player, 0x40) = one;
-    At<int>(player, 0x44) = two;
+    void* logic = At<void*>(board, 0x154);
+    for (size_t i = 0; i < 2; ++i) {
+        const std::string& name = g_rules.names[i];
+        Call(kSetText, &At<uint8_t>(logic, 0x18C + i * 0x1C), name.c_str(), name.size());
+    }
 }
 
 void(__fastcall* oBoardReset)(void*, void*);
 void __fastcall hBoardReset(void* board, void*) {
-    if (!g_starting && board == g_own && !g_matchMode) g_own = nullptr; // an ordinary game again
     const bool owned = Owned(board);
     oBoardReset(board, nullptr);
-    if (!owned) return;
-    ProtectProfile(board);
-    if (!g_starting) ReportAbort();         // restarted from the game's own menu
+    if (owned) ProtectProfile(board);       // also restarted from the game's own menu: it says `ready` again
 }
 
 // ------------------------------------------------------------- hooks: playing
@@ -478,104 +515,74 @@ void(__fastcall* oBoardButton)(void*, void*, int);
 void __fastcall hBoardButton(void* listener, void*, int id) {
     void* board = static_cast<uint8_t*>(listener) - 0x88;
     if (id == 1 && Owned(board)) return;    // Instant Replay, which also offers Undo
+    if (id == 0 && Owned(board) && g_loadingLogic) return;  // the options would hold up the level
     oBoardButton(listener, nullptr, id);
 }
 
 void(__fastcall* oBoardChar)(void*, void*, int);
 void __fastcall hBoardChar(void* board, void*, int c) {
     // The game listens for typed cheat words. One turns on Flippers and marks
-    // the player's profile. Space still pauses.
-    if (Owned(board) && static_cast<char>(c) != ' ') return;
+    // the player's profile. Space would pause.
+    if (Owned(board)) return;
     oBoardChar(board, nullptr, c);
 }
 
 void(__fastcall* oUpdateFiring)(void*, void*);
 void __fastcall hUpdateFiring(void* logic, void*) {
-    // Forget a new click, and one already counting down to a shot.
-    if (g_inputLocked && OwnedLogic(logic) && StateOf(logic) == PreShot) {
-        At<uint8_t>(logic, 0xEC) = 0;
-        At<uint8_t>(logic, 0xED) = 0;
-        At<int>(logic, 0xF0) = 0;
-    }
+    if (OwnedLogic(logic)) NoThrow([&] { g_rules.firing(logic); });
     oUpdateFiring(logic, nullptr);
 }
 
 int(__fastcall* oBeginShot)(void*, void*, int);
 int __fastcall hBeginShot(void* logic, void*, int replayPoint) {
-    if (Replaying(logic)) return oBeginShot(logic, nullptr, replayPoint);
-    // A shot can already be open after Shot Extender; it counts as one shot.
-    const bool opened = !g_shotOpen;
-    if (opened) {
-        g_shot.pegsHit = g_shot.orangeHit = 0;
-        g_shot.greenHit = false;
-        g_shotOpen = true;
+    if (!Replaying(logic) && OwnedLogic(logic)) Fire(g_rules.shot);
+    return oBeginShot(logic, nullptr, replayPoint);
+}
+
+// The balls are gone. Without an orange peg (+18) the game now says "No Orange -25%", and takes the
+// points soon after in UpdatePostShot. If that is not to be, it hears that there was one.
+void(__fastcall* oEndShot)(void*, void*);
+void __fastcall hEndShot(void* logic, void*) {
+    if (OwnedLogic(logic) && !g_rules.missCosts) At<uint8_t>(logic, 0x18) = 1;
+    // The Shot Extender (+F8) gives another ball first, and the shot ends a second time. Not in Fever (+F6).
+    const bool more = At<uint8_t>(logic, 0xF8) && !At<uint8_t>(logic, 0xF6);
+    if (OwnedLogic(logic) && !Replaying(logic) && !more) Fire(g_rules.ended);
+    oEndShot(logic, nullptr);
+}
+
+// Duel's bucket gives only points. With this rule it also gives the ball back, and the game is told
+// not to change players. The game says that it caught a ball (+19) once in each shot, and only if
+// that shot has hit a peg. If the last orange peg is gone it never gets here: the Duel has ended.
+void __fastcall hDoLevelDone(void* logic, void*);
+void(__fastcall* oFinishTurn)(void*, void*, int);
+void __fastcall hFinishTurn(void* logic, void*, int change) {
+    if (OwnedLogic(logic) && g_rules.goAgain && (change & 0xFF) && !Replaying(logic) && At<uint8_t>(logic, 0x19)) {
+        ++At<int>(logic, At<int>(logic, 0x128) == 1 ? 0x180 : 0x17C);
+        change = 0;
+        Fire(g_rules.again);
+    } else if (OwnedLogic(logic) && !Replaying(logic) && g_rules.decided && g_rules.decided()) {
+        hDoLevelDone(logic, nullptr);
+        return;
     }
-    const int result = oBeginShot(logic, nullptr, replayPoint);
-    if (opened) Fire(g_events.onShotStarted);
-    return result;
-}
-
-void(__fastcall* oPegHit)(void*, void*, void*, void*, int);
-void __fastcall hPegHit(void* logic, void*, void* ball, void* peg, int a4) {
-    // Runs on every contact; only the first one on a peg counts.
-    void* info = peg ? At<void*>(peg, 0xD0) : nullptr;
-    if (g_shotOpen && info && !Replaying(logic) && !At<uint8_t>(info, 0x14)) {
-        const int type = At<int>(info, 0x10);
-        ++g_shot.pegsHit;
-        if (type == Orange) ++g_shot.orangeHit;
-        if (type == Green) g_shot.greenHit = true;
-    }
-    oPegHit(logic, nullptr, ball, peg, a4);
-}
-
-// The last orange peg was just hit. The game has already taken it out of the
-// orange set, and marks the peg itself as hit before it gets here.
-void(__fastcall* oStartFever)(void*, void*);
-void __fastcall hStartFever(void* logic, void*) {
-    const bool again = At<uint8_t>(logic, 0xF6) != 0;
-    oStartFever(logic, nullptr);
-    if (!again && !Replaying(logic)) ReportCleared();
-}
-
-// A shot that hits nothing leads to a coin flip for the ball, unless the bucket
-// caught it (+19). Say so once the balls are gone: the game then goes straight
-// to the next turn, without the coin and without giving a ball.
-void(__fastcall* oUpdatePostShot)(void*, void*);
-void __fastcall hUpdatePostShot(void* logic, void*) {
-    if (OwnedLogic(logic) && At<int>(logic, 0x12C) == 0) At<uint8_t>(logic, 0x19) = 1;
-    oUpdatePostShot(logic, nullptr);
-}
-// Should a flip start anyway, it is lost. (It always wins on a new profile.)
-bool(__fastcall* oCoinFlip)(void*, void*);
-bool __fastcall hCoinFlip(void* logic, void*) {
-    return OwnedLogic(logic) ? false : oCoinFlip(logic, nullptr);
+    oFinishTurn(logic, nullptr, change);
 }
 
 void(__fastcall* oBeginTurn2)(void*, void*);
 void __fastcall hBeginTurn2(void* logic, void*) {
-    const int before = StateOf(logic);
+    // The game has just set the bucket's speed for this turn, which it then reaches step by step.
+    if (OwnedLogic(logic) && g_rules.bucket) At<int>(logic, 0x134) = g_rules.bucket;
     oBeginTurn2(logic, nullptr);
     if (Replaying(logic) || StateOf(logic) != PreShot) return;
-    if (g_loadingLogic == logic) {
-        g_loadingLogic = nullptr;
-        g_shotOpen = false;
-        Fire(g_events.onLevelLoaded);
-    } else if (before == PostPostShot || before == TotalMiss) {
-        FinishShot(logic);                  // not after Shot Extender or Undo
-    }
+    const bool loading = g_loadingLogic == logic;
+    if (OwnedLogic(logic)) Fire(loading ? g_rules.ready : g_rules.turn);
+    if (loading) g_loadingLogic = nullptr;
 }
 
 void(__fastcall* oDoLevelDone)(void*, void*);
 void __fastcall hDoLevelDone(void* logic, void*) {
-    if (Replaying(logic)) return oDoLevelDone(logic, nullptr);
-    const bool everyPeg = At<uint8_t>(logic, 0xFB) != 0;
-    const bool won = At<int>(logic, 0x360) == 0 && (!everyPeg || At<int>(logic, 0x36C) == 0);
-    // The original also writes high scores and statistics to the profile.
-    if (OwnedLogic(logic)) Call(kSetState, logic, static_cast<int>(LevelDone));
-    else oDoLevelDone(logic, nullptr);
-    FinishShot(logic);
-    if (won) ReportCleared();               // normally sent when Fever started
-    else if (!g_clearedSent) Fire(g_events.onOutOfBalls);
+    if (Replaying(logic) || !OwnedLogic(logic)) return oDoLevelDone(logic, nullptr);
+    Call(kSetState, logic, static_cast<int>(LevelDone));    // the original also writes scores and statistics to the profile
+    Fire(g_rules.over);
 }
 
 void(__fastcall* oUpdateLevelDone)(void*, void*);
@@ -596,8 +603,7 @@ Hook g_hooks[] = {
     PVP_HOOK(GotFocus), PVP_HOOK(InitLevel), PVP_HOOK(PickOrange), PVP_HOOK(PickPurple),
     PVP_HOOK(PickGreen), PVP_HOOK(Progress), PVP_HOOK(IsNewestLevel), PVP_HOOK(CharacterPicker),
     PVP_HOOK(ChooseCharacters), PVP_HOOK(BoardReset), PVP_HOOK(BoardButton), PVP_HOOK(BoardChar), PVP_HOOK(BeginTurn2),
-    PVP_HOOK(BeginShot), PVP_HOOK(PegHit), PVP_HOOK(StartFever), PVP_HOOK(UpdatePostShot),
-    PVP_HOOK(CoinFlip), PVP_HOOK(DoLevelDone), PVP_HOOK(UpdateLevelDone),
+    PVP_HOOK(BeginShot), PVP_HOOK(FinishTurn), PVP_HOOK(EndShot), PVP_HOOK(DoLevelDone), PVP_HOOK(UpdateLevelDone),
     PVP_HOOK(UpdateFiring), PVP_HOOK(Tutorial),
 };
 #undef PVP_HOOK
@@ -629,8 +635,6 @@ bool ImageIsMapped() {
 
 } // namespace
 
-void UninstallMenuButton();
-
 // Exposed for tests/test_game.cpp. `image` is the game as laid out in memory.
 bool CheckImage(const uint8_t* image, std::string& error) {
     const auto u32 = [&](uint32_t offset) {
@@ -657,8 +661,9 @@ bool CheckImage(const uint8_t* image, std::string& error) {
 
 void Uninstall() {
     g_events = Events();
-    g_matchMode = g_inputLocked = g_drewOverlay = false;
+    g_drewOverlay = g_duel = false;
     for (Hook& h : g_hooks) DisableHook(h);
+    SetShowPlace(false);
     UninstallMenuButton();
     // Trampolines are kept: the game may still be running inside one.
 }
@@ -691,6 +696,7 @@ bool Install(const Events& ev, std::string& error) {
         memcpy(h.patched, reinterpret_cast<void*>(h.target), 5);
         h.enabled = true;
     }
+    SetShowPlace(true);
     return true;
 }
 
@@ -703,54 +709,11 @@ bool InLevel() {
     return mode >= 1 && mode <= 4;          // not the editor or a replay
 }
 
-bool CurrentLevel(LevelRef& out) {
-    if (!InLevel()) return false;
-    if (At<int>(Board(), 0xB4) == 4) return false;  // challenges use their own level lists
-    const int stage = At<int>(App(), 0x764), level = At<int>(App(), 0x768);
-    if (stage < 0 || stage > 10 || level < 0 || level > 4) return false;
-    out.stage = stage;
-    out.level = level;
-    out.seed = Owned(Board()) ? g_seed : 0;
-    return true;
-}
-
-bool CanModifyBoard() {
-    void* logic = Logic();
-    return logic && g_loadingLogic != logic && StateOf(logic) == PreShot && !Replaying(logic) &&
-           !At<uint8_t>(logic, 0xF6) &&     // fever
-           !At<uint8_t>(logic, 0xEC) && !At<uint8_t>(logic, 0xED) && At<int>(logic, 0xF0) == 0 && // about to fire
-           !At<uint8_t>(Board(), 0xC2);     // paused
-}
-
-bool ReadBoard(BoardState& out) { return ReadBoardFrom(Logic(), out); }
-
-// For coop.cpp.
-bool IsMatchLogic(void* logic) { return OwnedLogic(logic); }
-
-int ConvertBlueToOrange(int count, uint32_t seed) {
-    if (count <= 0 || !CanModifyBoard()) return 0;
-    void* logic = Logic();
-    std::vector<void*> blue = BluePegs(logic);
-    std::mt19937 rng(seed);
-    Shuffle(blue, rng);
-    const int changed = std::min(count, static_cast<int>(blue.size()));
-    void* orangeSet = static_cast<uint8_t*>(logic) + 0x358;
-    void* otherSet = static_cast<uint8_t*>(logic) + 0x364;
-    for (int i = 0; i < changed; ++i) {
-        // Same three steps as the game's own routine at 4582F0. The win check
-        // counts orangeSet, so the type alone is not enough. Insert first: each
-        // set holds a reference to the peg.
-        void* key = blue[i];
-        void* where[3] = {};
-        Call<void*>(kSetInsert, orangeSet, static_cast<void*>(where), &key);
-        Call<int>(kSetErase, otherSet, &key);
-        Call(kSetPegType, key, static_cast<int>(Orange));
-    }
-    return changed;
-}
+bool HasPlayer() { return App() && At<void*>(App(), 0x878); }
 
 // Call from onFrame only: it destroys the current board.
-bool StartLevel(const LevelRef& level) {
+bool StartDuel(const LevelRef& level, const DuelRules& rules) {
+    if (rules.names[0].empty() || rules.names[1].empty()) return false;
     void* app = App();
     if (!app || level.stage < 0 || level.stage > 10 || level.level < 0 || level.level > 4) return false;
     if (!At<void*>(app, 0x878)) return false;               // no player profile yet
@@ -767,30 +730,48 @@ bool StartLevel(const LevelRef& level) {
     }
     if (At<int>(app, 0x32C) > 0) return false;
 
-    g_matchMode = true;
     g_seed = level.seed;
-    g_abortSent = false;
-    g_shotOpen = false;
     g_own = nullptr;
-    At<int>(app, 0x760) = kQuickPlay;
+    g_duel = true;
+    g_rules = rules;
+    At<int>(app, 0x760) = kDuel;
     At<int>(app, 0x764) = level.stage;
     At<int>(app, 0x768) = level.level;
     g_starting = true;
     Call(kShowBoard, app, 0, 1);
     g_starting = false;
     g_own = Board();
-    if (!g_own) return false;
+    if (!g_own) { g_duel = false; return false; }
     ProtectProfile(g_own);
     // The new board is not paused. If the window is in the background, the
     // next GotFocus has nothing to undo.
     g_skippedLostFocus = !At<uint8_t>(app, 0x4D2);
     return true;
 }
+void* DuelBoard() {
+    void* board = g_duel ? g_own : nullptr;
+    return board && board == Board() ? board : nullptr;
+}
+bool DuelLoading() { return g_loadingLogic != nullptr; }
+void RunFrame() { Fire(g_events.onFrame); }
 
-// Turning it off leaves a finished match board protected and held until the
-// player leaves or restarts it.
-void SetMatchMode(bool on) { g_matchMode = on; }
-void SetInputLocked(bool locked) { g_inputLocked = locked; }
+// The game keeps a list of stages (app+858: vector at +10), each with its levels (vector at
+// +5C). A level knows its own place, which tells whether we read the right thing.
+std::string LevelName(int stage, int level) {
+    if (stage < 0 || stage >= kStages || level < 0 || level >= kStageLevels) return {};
+    const auto item = [](void* owner, size_t vector, int count, int i) -> void* {
+        void** const first = owner ? At<void**>(owner, vector) : nullptr;
+        return first && At<void**>(owner, vector + 4) - first == count ? first[i] : nullptr;
+    };
+    void* app = App();
+    void* info = item(item(app ? At<void*>(app, 0x858) : nullptr, 0x10, kStages, stage), 0x5C, kStageLevels, level);
+    if (!info || At<uint32_t>(info, 0) != kLevelInfoVtable || At<int>(info, 0xC) != level || At<int>(info, 0x10) != stage)
+        return {};
+    const uint32_t size = At<uint32_t>(info, 0x44), capacity = At<uint32_t>(info, 0x48);    // std::string at +30
+    if (size > 40 || size > capacity) return {};
+    const char* text = capacity < 16 ? &At<char>(info, 0x34) : At<const char*>(info, 0x34);
+    return text ? std::string(text, size) : std::string();
+}
 
 // Call from onFrame only.
 void LeaveLevel() {
@@ -799,6 +780,7 @@ void LeaveLevel() {
     g_own = nullptr;                        // our own doing, not an abort
     Call(kDoToMenu, App());
     if (Board() == board) g_own = board;
+    else g_duel = false;
 }
 
 // ------------------------------------------------------------- drawing
@@ -853,6 +835,13 @@ const FontInfo kFonts[] = {
     {0x650308, 3}, {0x650308, 4}, {0x650308, 5},            // FONT_BUTTON
     {0x650308, 0x0D}, {0x650308, 0x0F}, {0x650308, 0x10},
 };
+// The large buttons' font has a space that is hardly wider than the gap between two letters.
+std::string Spaced(const std::string& s, TextSize size) {
+    if (size != TextSize::Button && size != TextSize::ButtonOver && size != TextSize::ButtonDown) return s;
+    std::string wide;
+    for (const char c : s) wide.append(c == ' ' ? 2 : 1, c);
+    return wide;
+}
 bool IsButtonFont(TextSize size) { return kFonts[static_cast<size_t>(size)].style >= 0; }
 // Null until loading finishes; the medium font stands in for a missing one.
 void* FontFor(TextSize size) {
@@ -886,7 +875,7 @@ void DrawText(void* g, int x, int y, const std::string& s, uint32_t argb, TextSi
     ++g_drawCalls;
     void* font = FontFor(size);
     if (!g || !font || s.empty()) return;
-    const GameText text(s);
+    const GameText text(Spaced(s, size));
     if (IsButtonFont(size) && font == *reinterpret_cast<void**>(kFonts[static_cast<size_t>(TextSize::Button)].global))
         reinterpret_cast<void(__cdecl*)(int)>(kButtonColors)(kFonts[static_cast<size_t>(size)].style);
     Call(kSetFont, g, font);
@@ -900,7 +889,7 @@ int TextWidth(const std::string& s, TextSize size) {
     // Only the measuring routine we have checked. Without it, guess wide.
     if (!font || (*static_cast<uint32_t**>(font))[0x1C / 4] != kStringWidth)
         return static_cast<int>(s.size()) * (size == TextSize::Title || size == TextSize::Huge ? 18 : 11);
-    const GameText text(s);
+    const GameText text(Spaced(s, size));
     return Call<int>(kStringWidth, font, &text.string);
 }
 
@@ -936,13 +925,28 @@ void PlayClick() {
 
 // The same arithmetic as the game's own mouse mapping (53E3F0), which the display
 // mod adjusts too. Only reads, so it is safe inside the window procedure.
-bool MouseToScreen(int clientX, int clientY, int& x, int& y) {
+namespace {
+bool Shown(GRect& to, GRect& from) {
     void* widgets = App() ? At<void*>(App(), 0x320) : nullptr;
     if (!widgets) return false;
-    const GRect to = At<GRect>(widgets, 0xBC), from = At<GRect>(widgets, 0xCC);
-    if (from.w <= 0 || from.h <= 0) return false;
+    to = At<GRect>(widgets, 0xBC); from = At<GRect>(widgets, 0xCC);
+    return from.w > 0 && from.h > 0;
+}
+} // namespace
+
+bool MouseToScreen(int clientX, int clientY, int& x, int& y) {
+    GRect to, from;
+    if (!Shown(to, from)) return false;
     x = MulDiv(clientX - from.x, to.w, from.w) + to.x;
     y = MulDiv(clientY - from.y, to.h, from.h) + to.y;
+    return true;
+}
+
+bool MouseToScreen(int clientX, int clientY, double& x, double& y) {
+    GRect to, from;
+    if (!Shown(to, from)) return false;
+    x = static_cast<double>(clientX - from.x) * to.w / from.w + to.x;
+    y = static_cast<double>(clientY - from.y) * to.h / from.h + to.y;
     return true;
 }
 
@@ -972,11 +976,16 @@ constexpr int kSlices = 23;                         // of the cover, for a smoot
 // bring the letters closer together than the font does, or the word would not fit.
 constexpr char kNewWord[] = "MULTIPLAYeR";
 constexpr int kLetterX[] = {21, 41, 58, 66, 82, 89, 104, 116, 128, 144, 158};
-constexpr int kLetterY = 80, kLetterTop = 49, kLetterH = 19; // baseline, and where the ink is
-constexpr int kBands = 6;                           // of color, from top to bottom
+// The face on the font sheet is 19 pixels high. QUICK PLAY on the glass
+// is 29. Scale the letters only in height and keep the same centre line.
+constexpr int kInkH = 19, kLetterH = 29, kLetterTop = 44, kLetterY = kLetterTop + 31;
+constexpr int kBands = kInkH;                      // one colour per row of the original face
 struct WordColors { uint32_t top, bottom, outline, glow; };
-constexpr WordColors kWordColors[2] = {{0xEEEC46, 0x62DA18, 0x08543A, 0x60BE28}, {0xFFFFEC, 0xC4FA3C, 0x0AA014, 0xECFF78}};
+constexpr WordColors kWordColors[2] = {{0xECF252, 0x82DE34, 0x08543A, 0x72CE36}, {0xFFFFEC, 0xC4FA3C, 0x0AA014, 0xECFF78}};
 
+// Another mod may still call our hooks after teardown. In that case, both pass
+// straight through. Installation can happen while the main menu is drawing.
+std::atomic<bool> g_menuStopped{false};
 bool g_duelRenamed = false; // drawn at least once, so the button says what a click does
 bool g_menuClick = false;
 
@@ -1039,7 +1048,11 @@ void WriteWord(void* g, void* font, int light, bool lit) {
         return all;
     }();
     Call(kSetFont, g, font);
+    // Graphics::DrawImage (4D7810) scales about a point in screen coordinates.
+    // Move that point with each copy so the outline and glow stay round.
+    At<float>(g, 0x14) = float(kLetterH) / kInkH;
     const auto write = [&](int dx, int dy, uint32_t rgb, int strength) {
+        At<float>(g, 0x1C) = At<float>(g, 0xC) + float(kLetterTop + dy);
         if (lit) // a quarter brighter, like the rest of the button
             for (int s = 0; s < 24; s += 8)
                 rgb = (rgb & ~(255u << s)) | std::min(255u, (rgb >> s & 255) * 5 / 4) << s;
@@ -1050,15 +1063,21 @@ void WriteWord(void* g, void* font, int light, bool lit) {
     const auto between = [&](uint32_t WordColors::*color) { return Mix(kWordColors[0].*color, kWordColors[1].*color, light, 255); };
     const uint32_t above = between(&WordColors::top), below = between(&WordColors::bottom),
                    outline = between(&WordColors::outline), halo = between(&WordColors::glow);
-    constexpr int glow[][2] = {{-4, 0}, {4, 0}, {0, -4}, {0, 4}, {-3, -3}, {3, -3}, {-3, 3}, {3, 3}};
-    constexpr int edge[][2] = {{-2, -1}, {2, -1}, {-2, 1}, {2, 1}, {-1, -2}, {1, -2}, {-1, 2}, {1, 2}};
-    for (const auto& d : glow) write(d[0], d[1], halo, 40 + 20 * light / 255);
-    for (const auto& d : edge) write(d[0], d[1], outline, 255);
+    // Many faint copies: together they fade out like the glow of the words above and below.
+    constexpr int glow[][3] = {{-7, 0, 7}, {7, 0, 7}, {0, -7, 7}, {0, 7, 7}, {-5, -5, 7}, {5, -5, 7}, {-5, 5, 7}, {5, 5, 7},
+        {-5, -2, 11}, {-5, 2, 11}, {5, -2, 11}, {5, 2, 11}, {-2, -5, 11}, {2, -5, 11}, {-2, 5, 11}, {2, 5, 11},
+        {-3, -3, 16}, {3, -3, 16}, {-3, 3, 16}, {3, 3, 16}, {-4, 0, 16}, {4, 0, 16}, {0, -4, 16}, {0, 4, 16}};
+    constexpr int edge[][3] = {{-2, 0, 110}, {2, 0, 110}, {0, -2, 110}, {0, 2, 110}, {-1, -1, 255}, {1, -1, 255}, {-1, 1, 255}, {1, 1, 255}};
+    for (const auto& d : glow) write(d[0], d[1], halo, d[2] + d[2] * light / 510);
+    for (const auto& d : edge) write(d[0], d[1], outline, d[2]);
     const GRect clip = At<GRect>(g, 0x20);
     for (int i = 0; i < kBands; ++i) {
         const int top = kLetterTop + kLetterH * i / kBands, bottom = kLetterTop + kLetterH * (i + 1) / kBands;
         Call(kClipRect, g, 0, top, kDuelW, bottom - top);
-        write(0, 0, Mix(above, below, i, kBands - 1), 255);
+        // The glass labels stay yellow at the top and turn green through
+        // the middle, with a softer change again near the foot.
+        constexpr int n = kBands - 1;
+        write(0, 0, Mix(above, below, i * i * (3 * n - 2 * i), n * n * n), 255);
         At<GRect>(g, 0x20) = clip;
     }
 }
@@ -1066,6 +1085,7 @@ void WriteWord(void* g, void* font, int light, bool lit) {
 // Every button of the game is drawn here, some of them twice for one look.
 void(__fastcall* oDrawButton)(void*, void*, void*);
 void __fastcall hDrawButton(void* button, void*, void* g) {
+    if (g_menuStopped) return oDrawButton(button, nullptr, g);
     void* picture = *reinterpret_cast<void**>(kDuelPicture);
     void* font = *reinterpret_cast<void**>(kDuelFont);
     void* panel = *reinterpret_cast<void**>(kMenuPanel);
@@ -1084,10 +1104,16 @@ void __fastcall hDrawButton(void* button, void*, void* g) {
     }
     if (!ours) { oDrawButton(button, nullptr, g); return; }
 
-    uint8_t state[0x2C];    // clip, color, font, draw mode, colorize
-    memcpy(state, static_cast<uint8_t*>(g) + 0x20, sizeof state);
+    uint8_t state[0x3C];    // scale and origin, clip, color, font, draw mode, colorize
+    memcpy(state, static_cast<uint8_t*>(g) + 0x10, sizeof state);
     const bool lit = At<int>(g, 0x44) == 1; // second time for a pressed button: adds light
     oDrawButton(button, nullptr, g);
+    // Pool covers the whole menu. Preserve the stock
+    // draw and graphics state, and leave click eligibility unchanged.
+    if (widescreen::g_menuCovered && widescreen::g_menuCovered()) {
+        memcpy(static_cast<uint8_t*>(g) + 0x10, state, sizeof state);
+        return;
+    }
 
     // The same choice as the original (101 hidden and 56 disabled never get here): 58 pressed, 59 under the mouse, 108 how far it has lit up.
     const bool down = At<uint8_t>(button, 0x58) && At<uint8_t>(button, 0x59);
@@ -1106,13 +1132,13 @@ void __fastcall hDrawButton(void* button, void*, void* g) {
         CoverDuel(g, wall, 255, lit);
         WriteWord(g, font, 0, lit);
     }
-    memcpy(static_cast<uint8_t*>(g) + 0x20, state, sizeof state);
+    memcpy(static_cast<uint8_t*>(g) + 0x10, state, sizeof state);
     g_duelRenamed = true;
 }
 
 void(__fastcall* oMenuDepress)(void*, void*, int);
 void __fastcall hMenuDepress(void* listener, void*, int id) {
-    if (id == kDuelId && g_duelRenamed) {
+    if (id == kDuelId && !g_menuStopped && g_duelRenamed) {
         void* menu = MainMenu();
         if (menu && listener == static_cast<uint8_t*>(menu) + 0x88) { g_menuClick = true; return; }
     }
@@ -1133,6 +1159,7 @@ bool InstallMenuButton(std::string& error) {
         error = text;
         return false;
     }
+    g_menuStopped = true;  // don't change the label until the click handler is installed too
     for (Hook& h : g_menuHooks) {
         void* target = reinterpret_cast<void*>(h.target);
         MH_STATUS status = MH_CreateHook(target, h.detour, h.original);
@@ -1145,23 +1172,29 @@ bool InstallMenuButton(std::string& error) {
         memcpy(h.patched, target, 5);
         h.enabled = true;
     }
+    g_menuStopped = false;
     return true;
 }
 
 void UninstallMenuButton() {
+    g_menuStopped = true;
     g_duelRenamed = g_menuClick = false;
     for (Hook& h : g_menuHooks) DisableHook(h);
 }
 
 bool TakeMenuClick() { return std::exchange(g_menuClick, false); }
 
-bool CanOpenDuel() {
-    void* menu = g_duelRenamed ? MainMenu() : nullptr;
+bool OnMainMenu() { return MainMenu() != nullptr; }
+
+bool MainMenuFree() {
+    void* menu = MainMenu();
     // In place (screens slide in, and every move restarts the countdown at C4), and
     // not showing a certificate.
     return menu && !At<int>(menu, 0x30) && !At<int>(menu, 0x34) && At<int>(menu, 0xC4) <= 0 &&
            At<int>(menu, 0xE8) >= At<int>(menu, 0xEC);
 }
+
+bool CanOpenDuel() { return g_duelRenamed && MainMenuFree(); }
 
 void OpenDuel() {
     if (CanOpenDuel()) oMenuDepress(static_cast<uint8_t*>(MainMenu()) + 0x88, nullptr, kDuelId);

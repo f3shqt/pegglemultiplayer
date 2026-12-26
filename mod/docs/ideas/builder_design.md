@@ -1,5 +1,8 @@
 # Two-player map builder: design
 
+> Written while the mod was a race ("1v1") and co-op, with both players on boards of their own. Those are gone; the mod
+> is Peggle's own Duel and 8-ball pool now. Kept for the ideas only: what this says about the code is out of date.
+
 Design only. Nothing here has been built or tried in the game.
 
 How sure each part is:

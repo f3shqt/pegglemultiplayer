@@ -7,7 +7,8 @@ Keep BuildDir short: the compiler cannot handle very long paths.
 param(
     [string]$MinHookDir = $env:MINHOOK_DIR,
     [string]$BuildDir = (Join-Path $HOME '.pvp-build'),
-    [switch]$Test
+    [switch]$Test,
+    [switch]$Soak        # with -Test: also thousands of simulated games, about half an hour
 )
 $ErrorActionPreference = 'Stop'
 
@@ -21,14 +22,15 @@ if ($LASTEXITCODE) { throw 'Configuring failed.' }
 & cmake --build $BuildDir --config Release --parallel
 if ($LASTEXITCODE) { throw 'The build failed.' }
 if ($Test) {
-    & ctest --test-dir $BuildDir -C Release --output-on-failure
+    $some = if (-not $Soak) { '-E', '^test_duel_sim$' }
+    & ctest --test-dir $BuildDir -C Release --output-on-failure --parallel 2 @some
     if ($LASTEXITCODE) { throw 'Tests failed.' }
 }
 
 $dist = Join-Path $PSScriptRoot 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 foreach ($f in 'PegglePvP.dll', 'PeggleLauncher.exe', 'PeggleBot.exe') {
-    try { Copy-Item (Join-Path $BuildDir "Release\$f") $dist -Force }
+    try { Copy-Item (Join-Path $BuildDir "duel\Release\$f") $dist -Force }
     catch { throw "Could not replace $f in dist. Close Peggle and the launcher, then try again." }
 }
 Write-Host "Done: $dist"

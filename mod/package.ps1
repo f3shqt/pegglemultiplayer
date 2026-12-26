@@ -1,15 +1,14 @@
 <#
-Makes PegglePvP.zip, the file to send to a friend, from the built files in mod\dist.
+Makes PeggleMultiplayer.zip, the same file for both players, from the built files in mod\dist.
   .\package.ps1
   .\package.ps1 -WithBot        also the practice bot
-  .\package.ps1 -WithDisplay    also PeggleDisplay.dll (copy it to dist first)
+  .\package.ps1 -Source X       takes the files from X, such as the folder "duel\Release" of a build
 Stops without making a zip if a file is missing, damaged, not 32-bit or contains personal paths.
 #>
 param(
     [string]$Source = (Join-Path $PSScriptRoot 'dist'),
     [string]$OutDir = (Join-Path $PSScriptRoot 'dist'),
-    [switch]$WithBot,
-    [switch]$WithDisplay
+    [switch]$WithBot
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
@@ -61,18 +60,17 @@ function Find-PersonalText([byte[]]$Bytes) {
     }
 }
 
+$product = 'PeggleMultiplayer'
 $texts = Join-Path $PSScriptRoot 'package'
+$duelTexts = Join-Path $texts 'Duel'
 $files = @(
     @{ Path = Join-Path $Source 'PeggleLauncher.exe'; Code = 'launcher' }
     @{ Path = Join-Path $Source 'PegglePvP.dll'; Code = 'src' }
-    @{ Path = Join-Path $texts 'How to play.txt' }
+    @{ Path = Join-Path $duelTexts 'How to play Duel.txt' }
     @{ Path = Join-Path $texts 'MinHook licence.txt' }
 )
 if ($WithBot) {
     $files += @{ Path = Join-Path $Source 'PeggleBot.exe'; Code = 'src' }, @{ Path = Join-Path $texts 'Practice bot.txt' }
-}
-if ($WithDisplay) {
-    $files += @{ Path = Join-Path $Source 'PeggleDisplay.dll'; Code = 'display' }, @{ Path = Join-Path $texts 'Larger view.txt' }
 }
 
 # Each file is read once, so what was checked is what goes into the zip.
@@ -92,9 +90,9 @@ foreach ($f in $files) {
     $found = Find-PersonalText $f.Bytes
     if ($found) { $problems += "$($f.Name) contains a path or personal detail: $found" }
 }
-$zip = Join-Path $OutDir 'PegglePvP.zip'
+$zip = Join-Path $OutDir "$product.zip"
 if ($problems) {
-    $old = if (Test-Path -LiteralPath $zip) { "`nThe PegglePvP.zip that is there now is an older one." }
+    $old = if (Test-Path -LiteralPath $zip) { "`nThe $product.zip that is there now is an older one." }
     throw "No zip was made:`n  $($problems -join "`n  ")$old"
 }
 
@@ -109,7 +107,7 @@ else {
 $memory = New-Object IO.MemoryStream
 $archive = New-Object IO.Compression.ZipArchive($memory, [IO.Compression.ZipArchiveMode]::Create, $true)
 foreach ($f in $files) {
-    $entry = $archive.CreateEntry("PegglePvP/$($f.Name)", [IO.Compression.CompressionLevel]::Optimal)
+    $entry = $archive.CreateEntry("$product/$($f.Name)", [IO.Compression.CompressionLevel]::Optimal)
     $entry.LastWriteTime = $date
     $stream = $entry.Open()
     $stream.Write($f.Bytes, 0, $f.Bytes.Length)
@@ -117,7 +115,7 @@ foreach ($f in $files) {
 }
 $archive.Dispose()
 New-Item -ItemType Directory -Force $OutDir | Out-Null
-$zip = Join-Path (Resolve-Path -LiteralPath $OutDir).ProviderPath 'PegglePvP.zip'
+$zip = Join-Path (Resolve-Path -LiteralPath $OutDir).ProviderPath "$product.zip"
 [IO.File]::WriteAllBytes($zip, $memory.ToArray())
 
 # Read the finished zip back and compare it with what was checked.
@@ -126,7 +124,7 @@ $archive = New-Object IO.Compression.ZipArchive((New-Object IO.MemoryStream(, $w
 try {
     $same = $archive.Entries.Count -eq $files.Count
     foreach ($f in $files) {
-        $entry = $archive.GetEntry("PegglePvP/$($f.Name)")
+        $entry = $archive.GetEntry("$product/$($f.Name)")
         if (-not $entry) { $same = $false; continue }
         $copy = New-Object IO.MemoryStream
         $stream = $entry.Open(); $stream.CopyTo($copy); $stream.Dispose()

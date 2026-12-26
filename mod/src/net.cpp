@@ -12,16 +12,10 @@
 //   Closed  was connected and the connection ended; Error() says why
 // Messages received before the connection ended can still be polled.
 //
+// A lobby on a server (Lobby) uses the same Peer, but its bytes go through lobby::Line.
 // Join codes (optional, for hosting through a public tunnel): see "join codes".
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
+#include "socket.h"
+#include "lobby.h"
 #include <bcrypt.h>
 
 #include "pvp.h"
@@ -32,8 +26,10 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "bcrypt.lib")
@@ -50,6 +46,7 @@ constexpr DWORD kTickMs = 250;
 
 struct Options {
     bool loopbackOnly = false;              // for a tunnel program on this PC, and tests
+    bool internet = true;                   // anyone can knock: see "Hosting on the open internet"
     uint32_t pingMs = 2000;
     uint32_t silenceMs = 10000;
     uint32_t handshakeMs = 5000;
@@ -57,31 +54,9 @@ struct Options {
     uint32_t connectMs = 8000;              // per address
     uint32_t bindRetryMs = 3000;            // lets a just-closed session free the port
     uint32_t flushMs = 1000;
-};
-
-class Socket {
-public:
-    Socket() = default;
-    explicit Socket(SOCKET s) : s_(s) {}
-    Socket(Socket&& o) noexcept : s_(o.s_) { o.s_ = INVALID_SOCKET; }
-    Socket& operator=(Socket&& o) noexcept { std::swap(s_, o.s_); return *this; }
-    ~Socket() { Reset(); }
-    void Reset() { if (s_ != INVALID_SOCKET) closesocket(s_); s_ = INVALID_SOCKET; }
-    SOCKET Get() const { return s_; }
-    explicit operator bool() const { return s_ != INVALID_SOCKET; }
-private:
-    SOCKET s_ = INVALID_SOCKET;
-};
-
-class Event {
-public:
-    explicit Event(bool manual) : h_(CreateEventW(nullptr, manual, FALSE, nullptr)) {}
-    ~Event() { if (h_) CloseHandle(h_); }
-    Event(const Event&) = delete;
-    Event& operator=(const Event&) = delete;
-    HANDLE Get() const { return h_; }
-private:
-    HANDLE h_;
+    double checksPerSecond = 0.25;          // see kCheckBurst
+    int maxWrong = 200;                     // wrong codes on the open internet before hosting ends:
+                                            // by then a stranger has had a 1 in 70,000 chance
 };
 
 struct Session {
@@ -99,18 +74,33 @@ struct Session {
     std::vector<uint8_t> out;               // whole encoded frames
     bool behind = false;                    // the other side is not keeping up with what we send
     bool outOverflow = false;
+    uint32_t guests = 0;                    // how often someone has connected
+    // The game thread can run a frame behind the connection. Keep this
+    // number across NextGuest so a new arrival's hello waits in the queue.
+    std::optional<uint32_t> accepted;
+    bool CurrentGuest() const { return !accepted || *accepted == guests; } // with mu held
 
+    // For the one who created a lobby
+    std::atomic<LobbyGame> game{LobbyGame::Later};
+    std::atomic<bool> keep{false};          // stays open when the guest goes
+    enum { Nobody, This, ForGood };
+    std::atomic<int> sendAway{Nobody};
+    std::atomic<bool> mine{false};          // this is one, so all of that is possible
+
+    // Waits for the next guest. What the last one said or was to hear is over. With mu held.
+    void NextGuest() {
+        in.clear();
+        out.clear();
+        inBytes = 0;
+        readPaused = behind = outOverflow = false;
+        state = NetState::Listening;
+        error.clear();
+    }
     void Set(NetState s, std::string e = {}) {
         std::lock_guard<std::mutex> l(mu);
         state = s;
         error = std::move(e);
     }
-};
-
-struct WinsockScope {
-    bool ok;
-    WinsockScope() { WSADATA d; ok = WSAStartup(MAKEWORD(2, 2), &d) == 0; }
-    ~WinsockScope() { if (ok) WSACleanup(); }
 };
 
 // Waits for the session to be woken or for `ev`. The caller rechecks everything.
@@ -133,6 +123,10 @@ void Wait(Session& ss, HANDLE ev, DWORD ms) {
 // a proof. A code this short can then be found offline: in minutes on a fast
 // graphics card, in spite of the slow key derivation.
 //
+// Hosting on the open internet (Options::internet) has more limits, as there an address tells
+// strangers apart: how many connections and how many wrong codes each one gets, and how many wrong
+// codes there may be in all before hosting ends. Behind a tunnel everyone is 127.0.0.1.
+//
 // This only decides who gets the seat. Game messages are not encrypted or
 // signed, so whoever carries the traffic (a tunnel service) can read and change
 // them after the exchange.
@@ -150,13 +144,18 @@ constexpr size_t kMaxQueued = 64;           // and those whose proof waits to be
 // Over all connections, since behind a tunnel they all come from 127.0.0.1. There are 27^5
 // (14 million) codes, so three hours of guessing at this pace has a 1 in 5,000 chance.
 // The first few checks are immediate, so without a flood nobody notices the limit.
-constexpr double kChecksPerSecond = 0.25;
 constexpr double kCheckBurst = 10;
 // In a flood the next proof to check is picked at random, and those not picked in this
 // time are told to come back. Short, so a flood can't fill the queue with old connections.
 constexpr uint64_t kQueueMs = 2000;
 constexpr int kTellHostAfter = 10;          // wrong codes
 constexpr uint64_t kLingerMs = 1000;
+// For each address, on the open internet. A friend who mistypes has a few tries, and a joiner that
+// was dropped knocks about ten times a second for a moment.
+constexpr int kAtOnce = 4;                  // connections without the right code
+constexpr double kKnocks = 30, kKnocksPerSecond = 2;
+constexpr double kWrongTries = 5, kWrongTriesPerSecond = 1.0 / 60;
+constexpr size_t kMaxAddresses = 4096;      // remembered
 constexpr uint64_t kKnockAgainMs = 6000;    // how long a joiner retries after being dropped
 constexpr uint64_t kBusyMs = 90000;         // and after the host said it is busy
 
@@ -279,14 +278,22 @@ public:
         while (!ss_.stop) {
             ResetEvent(ev);
             for (int i = 0; i < 16; ++i) {
-                Socket s(accept(listener.Get(), nullptr, nullptr));
+                sockaddr_storage from{};
+                int size = sizeof from;
+                Socket s(accept(listener.Get(), reinterpret_cast<sockaddr*>(&from), &size));
                 if (!s) break;
-                Greet(std::move(s), ev);
+                const uint32_t who = from.ss_family == AF_INET ? ntohl(reinterpret_cast<sockaddr_in&>(from).sin_addr.s_addr) : 0;
+                if (!ss_.opt.internet || MayKnock(who)) Greet(std::move(s), ev, who);
             }
             queued_ = CountQueued();
             for (Visitor& v : visitors_) Listen(v);
             Socket friendly = CheckProofs();
             Sweep();
+            if (ss_.opt.internet && wrong_ >= ss_.opt.maxWrong) {
+                visitors_.clear();
+                ss_.Set(NetState::Failed, "Too many wrong codes from strangers, so hosting has stopped. Host again with a new code.");
+                return {};
+            }
             if (friendly) {
                 visitors_.clear();
                 return friendly;
@@ -302,6 +309,7 @@ private:
         Socket s;
         Stage stage = Stage::Waiting;
         uint64_t since = 0;                 // when this stage began
+        uint32_t who = 0;                   // IPv4 address, on the open internet
         Bytes hello, rx;
     };
 
@@ -309,9 +317,40 @@ private:
         return size_t(std::count_if(visitors_.begin(), visitors_.end(), [](const Visitor& v) { return v.stage == Stage::Queued; }));
     }
 
-    void Greet(Socket s, HANDLE ev) {
+    // What an address may still do. Both numbers fill up again with time.
+    struct Allowance { double knocks = kKnocks, tries = kWrongTries; uint64_t since = 0; };
+    Allowance& Refilled(uint32_t who) {
+        const uint64_t now = GetTickCount64();
+        const auto refill = [now](Allowance& a) {
+            const double seconds = double(now - a.since) / 1000;
+            a.knocks = std::min(kKnocks, a.knocks + seconds * kKnocksPerSecond);
+            a.tries = std::min(kWrongTries, a.tries + seconds * kWrongTriesPerSecond);
+            a.since = now;
+        };
+        if (allowed_.size() >= kMaxAddresses && !allowed_.count(who)) {     // forget who has done nothing wrong lately
+            for (auto i = allowed_.begin(); i != allowed_.end();) {
+                refill(i->second);
+                i = i->second.tries >= kWrongTries ? allowed_.erase(i) : std::next(i);
+            }
+            if (allowed_.size() >= kMaxAddresses) allowed_.erase(allowed_.begin());
+        }
+        Allowance& a = allowed_.try_emplace(who, Allowance{kKnocks, kWrongTries, now}).first->second;
+        refill(a);
+        return a;
+    }
+    bool MayKnock(uint32_t who) {
+        Allowance& a = Refilled(who);
+        if (a.knocks < 1) return false;
+        a.knocks -= 1;
+        return a.tries >= 1 && std::count_if(visitors_.begin(), visitors_.end(), [who](const Visitor& v) {
+            return v.who == who && v.stage != Stage::Gone;
+        }) < kAtOnce;
+    }
+
+    void Greet(Socket s, HANDLE ev, uint32_t who) {
         if (visitors_.size() - CountQueued() >= kMaxPending) MakeRoom();
         Visitor v;
+        v.who = who;
         v.hello = Header(kHello);
         v.hello.insert(v.hello.end(), salt_.begin(), salt_.end());
         v.hello.resize(kHelloSize);
@@ -360,7 +399,7 @@ private:
 
     Socket CheckProofs() {
         const uint64_t now = GetTickCount64();
-        checks_ = std::min(kCheckBurst, checks_ + double(now - lastRefill_) * kChecksPerSecond / 1000);
+        checks_ = std::min(kCheckBurst, checks_ + double(now - lastRefill_) * ss_.opt.checksPerSecond / 1000);
         lastRefill_ = now;
         while (checks_ >= 1) {
             const size_t queued = CountQueued();
@@ -379,6 +418,7 @@ private:
                 next->stage = Stage::Gone;
             } else {
                 Refuse(*next, kWrong);
+                if (ss_.opt.internet) Refilled(next->who).tries -= 1;
                 if (++wrong_ >= kTellHostAfter)
                     ss_.Set(NetState::Listening, "Wrong codes tried so far: " + std::to_string(wrong_) +
                                                  ". If that isn't your friend, cancel and host again with a new code.");
@@ -415,6 +455,7 @@ private:
     Bytes salt_;
     Key key_{};
     std::vector<Visitor> visitors_;
+    std::unordered_map<uint32_t, Allowance> allowed_;
     size_t queued_ = 0;
     int wrong_ = 0;
     double checks_ = kCheckBurst;
@@ -508,8 +549,8 @@ struct PeerEnd {
 
 class Peer {
 public:
-    Peer(Session& ss, Socket s, Socket* listener, Bytes received = {})
-        : ss_(ss), s_(std::move(s)), listener_(listener), rx_(std::move(received)) {}
+    Peer(Session& ss, Socket s, Socket* listener, Bytes received = {}, lobby::Line* line = nullptr)
+        : ss_(ss), s_(std::move(s)), listener_(listener), line_(line), rx_(std::move(received)) {}
 
     PeerEnd Run() {
         BOOL on = TRUE;
@@ -531,6 +572,8 @@ public:
                 ss_.behind = writeBlocked_ || (pingAt_ && GetTickCount64() - pingAt_ > kSlowPingMs);
                 if (tx_.empty()) tx_.swap(ss_.out);
             }
+            if (ss_.sendAway != Session::Nobody) return End("");
+            if (line_) line_->Tell(ss_.game);
             if (overflow) return End("The connection is too slow to keep up.");
             if (!Write()) return End("The other player disconnected.");
 
@@ -552,6 +595,10 @@ public:
             }
             if (off_ < tx_.size() && !writeBlocked_) continue;
             if (r == Read::More) continue;
+            if (tx_.empty()) {              // queued while the last piece was stuck: its wake-up is used up
+                std::lock_guard<std::mutex> l(ss_.mu);
+                if (!ss_.out.empty()) continue;
+            }
             Wait(ss_, ev_.Get(), std::min<DWORD>(kTickMs, std::max<DWORD>(ss_.opt.pingMs / 4, 1)));
             WSANETWORKEVENTS ne;
             WSAEnumNetworkEvents(s_.Get(), ev_.Get(), &ne);
@@ -559,6 +606,7 @@ public:
         if (connected_) FlushAndClose();
         return End("");
     }
+    Socket Back() { return std::move(s_); }     // a lobby's server is still there when the guest is not
 
 private:
     enum class Read { Idle, More, Paused, Gone, Bad, NeedsCode };
@@ -572,10 +620,14 @@ private:
         tx_.insert(tx_.end(), f.begin(), f.end());
     }
 
+    int Give(const char* data, int n) { return line_ ? line_->Send(data, n) : send(s_.Get(), data, n, 0); }
+    int Take(char* to, int n) { return line_ ? line_->Receive(to, n) : recv(s_.Get(), to, n, 0); }
+
     bool Write() {
+        if (line_ && !line_->Flush()) return false;
         writeBlocked_ = false;
         while (off_ < tx_.size()) {
-            const int n = send(s_.Get(), reinterpret_cast<const char*>(tx_.data() + off_), int(tx_.size() - off_), 0);
+            const int n = Give(reinterpret_cast<const char*>(tx_.data() + off_), int(tx_.size() - off_));
             if (n == SOCKET_ERROR) {
                 if (WSAGetLastError() != WSAEWOULDBLOCK) return false;
                 writeBlocked_ = true;
@@ -585,6 +637,7 @@ private:
         }
         tx_.clear();
         off_ = 0;
+        writeBlocked_ = line_ && line_->Waiting();
         return true;
     }
 
@@ -605,7 +658,10 @@ private:
             if (!connected_) {
                 connected_ = true;
                 if (listener_) listener_->Reset();    // one opponent only
-                ss_.Set(NetState::Connected);
+                std::lock_guard<std::mutex> l(ss_.mu);
+                ++ss_.guests;
+                ss_.state = NetState::Connected;
+                ss_.error.clear();
             }
             if (m.type == MsgType::Ping) {
                 if (tx_.size() - off_ < kPongRoom) Queue(MsgType::Pong);
@@ -625,7 +681,7 @@ private:
             const Read d = Drain();
             if (d != Read::Idle) return d;
             char tmp[16 * 1024];
-            const int n = recv(s_.Get(), tmp, sizeof tmp, 0);
+            const int n = Take(tmp, sizeof tmp);
             if (n == 0) return Read::Gone;
             if (n == SOCKET_ERROR) return WSAGetLastError() == WSAEWOULDBLOCK ? Read::Idle : Read::Gone;
             lastRecv_ = GetTickCount64();
@@ -646,14 +702,14 @@ private:
                     tx_.swap(ss_.out);
                 }
                 if (!Write()) return;
-                if (tx_.empty()) {
+                if (tx_.empty() && !writeBlocked_) {
                     std::lock_guard<std::mutex> l(ss_.mu);
                     sentAll = ss_.out.empty();
                 }
                 if (sentAll) shutdown(s_.Get(), SD_SEND);
             }
             for (int i = 0; i < 64; ++i) {
-                const int n = recv(s_.Get(), tmp, sizeof tmp, 0);
+                const int n = Take(tmp, sizeof tmp);
                 if (n == 0) return;
                 if (n == SOCKET_ERROR) {
                     if (WSAGetLastError() != WSAEWOULDBLOCK) return;
@@ -670,6 +726,7 @@ private:
     Session& ss_;
     Socket s_;
     Socket* listener_;
+    lobby::Line* line_;                     // in a lobby everything goes through this
     Event ev_{true};
     std::vector<uint8_t> rx_, tx_;
     size_t off_ = 0;
@@ -681,26 +738,13 @@ private:
 
 // ------------------------------------------------------------ hosting
 // Returns 0 on success, otherwise a Winsock error.
-int Listen(const Options& opt, uint16_t port, Socket& out) {
-    int err = 0;
-    if (!opt.loopbackOnly) {
-        // IPv6 socket that also takes IPv4, where the system has IPv6.
-        Socket s(socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP));
-        DWORD off = 0;
-        if (s && setsockopt(s.Get(), IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&off), sizeof off) == 0) {
-            sockaddr_in6 a{};
-            a.sin6_family = AF_INET6;
-            a.sin6_port = htons(port);
-            if (bind(s.Get(), reinterpret_cast<sockaddr*>(&a), sizeof a) == 0 && listen(s.Get(), SOMAXCONN) == 0) {
-                out = std::move(s);
-                return 0;
-            }
-            err = WSAGetLastError();
-            if (err == WSAEADDRINUSE || err == WSAEACCES) return err;
-        }
-    }
+int Listen(const Options& opt, uint16_t port, Socket& out) {     // IPv4: the limits for each address are for that
     Socket s(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (!s) return WSAGetLastError();
+    // Else another program on this PC could share the port, and get those who mean us.
+    BOOL alone = TRUE;
+    if (opt.internet && setsockopt(s.Get(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&alone), sizeof alone) != 0)
+        return WSAGetLastError();
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
@@ -718,8 +762,9 @@ void RunHost(Session& ss, uint16_t port) {
         if (ss.stop) return;
         const int err = Listen(ss.opt, port, listener);
         if (err == 0) break;
-        if (err != WSAEADDRINUSE || GetTickCount64() >= giveUp) {
-            ss.Set(NetState::Failed, err == WSAEADDRINUSE
+        const bool taken = err == WSAEADDRINUSE || (ss.opt.internet && err == WSAEACCES);   // also with "alone"
+        if (!taken || GetTickCount64() >= giveUp) {
+            ss.Set(NetState::Failed, taken
                 ? "Port " + std::to_string(port) + " is already in use on this PC."
                 : "Couldn't open port " + std::to_string(port) + " for hosting.");
             return;
@@ -734,14 +779,17 @@ void RunHost(Session& ss, uint16_t port) {
     }
     if (!ss.code.empty()) {
         Doorman door(ss);
+        if (ss.opt.internet) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // a flood must not slow the game down
         while (!ss.stop) {
             Socket s = door.Admit(listener, ev.Get());
             if (!s) return;
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
             const PeerEnd end = Peer(ss, std::move(s), &listener).Run();
             if (end.connected) {
                 ss.Set(NetState::Closed, end.why);
                 return;
             }
+            if (ss.opt.internet) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
         return;
     }
@@ -822,7 +870,7 @@ int Connect(Session& ss, const ADDRINFOEXW& a, Socket& out) {
 const char* ConnectErrorText(int err) {
     switch (err) {
     case WSAECONNREFUSED: return "No match is being hosted at that address.";
-    case WSAETIMEDOUT: return "No answer. Check the address, and the host's firewall and port forwarding.";
+    case WSAETIMEDOUT: return "No answer. Ask the host whether they are still hosting, and for the current address.";
     case WSAENETUNREACH:
     case WSAEHOSTUNREACH:
     case WSAEADDRNOTAVAIL: return "That address can't be reached from this network.";
@@ -889,10 +937,314 @@ void RunJoin(Session& ss, const std::wstring& host, uint16_t port) {
     }
 }
 
+// ------------------------------------------------------------ a lobby on a server
+// Both players run this: they connect to the server, find each other there, prove to each other
+// that they have the same password, and then a Peer goes on as with any other connection.
+enum Said : uint8_t { kIAm = 1, kProves = 2, kWrongPassword = 3 };  // first byte of what they say before that
+constexpr size_t kEcho = 8;
+constexpr uint64_t kAnswerMs = 10000;       // the server's, and each of the other player's
+constexpr uint64_t kLobbyPingMs = 10000, kLobbySilenceMs = 30000;
+constexpr const char* kLostServer = "The connection to the lobby server was lost.";
+
+std::string LobbyConnectText(int err) {
+    switch (err) {
+    case WSAECONNREFUSED: return "The lobby server isn't running, or the port is wrong.";
+    case WSAETIMEDOUT: return "The lobby server doesn't answer. Try again later.";
+    default: return "Couldn't reach the lobby server. Check your internet connection.";
+    }
+}
+
+constexpr const char* kNoAnswer = "The lobby server hung up. Try again.";
+constexpr const char* kNotThere = "That isn't a lobby server. Check the address and the port.";
+constexpr const char* kOddAnswer = "The lobby server doesn't answer as it should. Check the address and the port.";
+
+// Connects to the server. Returns why not, or nothing; also nothing if it was stopped.
+std::string Reach(Session& ss, const std::wstring& server, uint16_t port, Socket& s, Event& ev) {
+    AddrList addrs;
+    if (!Resolve(ss, server, port, addrs)) return "Couldn't find the lobby server. Check its address.";
+    int err = WSAEHOSTUNREACH;
+    for (const ADDRINFOEXW* a = addrs.p; a && err && !ss.stop; a = a->ai_next) err = Connect(ss, *a, s);
+    if (ss.stop) return {};
+    if (err) return LobbyConnectText(err);
+    BOOL on = TRUE;
+    setsockopt(s.Get(), IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof on);
+    return WSAEventSelect(s.Get(), ev.Get(), FD_READ | FD_WRITE | FD_CLOSE) != 0 ? kLostServer : std::string();
+}
+
+// Asks for the public list. Returns why there is none, or nothing.
+std::string RunList(Session& ss, const std::wstring& server, uint16_t port, std::vector<ListedLobby>& out) {
+    Socket s;
+    Event ev(true);
+    const std::string why = Reach(ss, server, port, s, ev);
+    if (!why.empty() || ss.stop) return why;
+    lobby::Wire wire(s.Get());
+    wire.Greet(lobby::kList, {});
+    bool in = false;
+    for (const uint64_t start = GetTickCount64(); !ss.stop; Wait(ss, ev.Get(), kTickMs)) {
+        ResetEvent(ev.Get());
+        if (!wire.Flush()) return kLostServer;
+        using Got = lobby::Wire::Got;
+        if (!in) {
+            uint8_t answer = 0;
+            const Got got = wire.ReadAnswer(answer);
+            if (got == Got::NotAServer) return kNotThere;
+            if (got == Got::Gone) return kNoAnswer;
+            if (got == Got::Some && answer == lobby::kTooMany) return "Too many refreshes. Wait a minute.";
+            if (got == Got::Some && answer != lobby::kYes) return lobby::AnswerText(answer);
+            in = got == Got::Some;
+        }
+        if (in) {
+            uint8_t kind = 0;
+            Bytes said;
+            const Got got = wire.Read(kind, said);
+            if (got == Got::Some && kind == lobby::kLobbies && lobby::ReadList(said, out)) return {};
+            if (got != Got::Nothing) return got == Got::Gone ? kLostServer : "The lobby server sent a damaged list.";
+        }
+        if (GetTickCount64() - start >= kAnswerMs) return kOddAnswer;
+    }
+    return {};
+}
+
+// `place` has been checked: clean words, and a password if it isn't open.
+void RunLobby(Session& ss, bool host, const std::wstring& server, const LobbyPlace& place) {
+    const auto fail = [&ss](const std::string& why) { ss.Set(NetState::Failed, why); };
+    const lobby::Secret secret(place.name, place.password);
+    if (ss.stop) return;
+    Socket s;
+    Event ev(true);
+    const std::string unreached = Reach(ss, server, place.port, s, ev);
+    if (ss.stop) return;
+    if (!unreached.empty()) { fail(unreached); return; }
+    ss.mine = host;
+    lobby::Wire wire(s.Get());
+    ListedLobby shown;
+    shown.name = place.name;
+    shown.password = !place.open;
+    shown.game = ss.game;
+    wire.Greet(host ? lobby::kOpen : lobby::kJoin, secret.id, host && place.listed ? &shown : nullptr);
+
+    const uint64_t start = GetTickCount64();
+    uint64_t heard = start, pinged = start, since = 0;      // since: this attempt began. 0: nobody is there
+    bool in = false;                        // the server has said yes
+    int wrong = 0;
+    std::unique_ptr<lobby::Exchange> exchange;
+    bool met = false;                       // the other one's half is here
+    const auto say = [&wire](Said what, const uint8_t* data, size_t n, const uint8_t* more = nullptr, size_t m = 0) {
+        Bytes b{uint8_t(what)};
+        if (what == kIAm) b.push_back(lobby::kVersion);
+        b.insert(b.end(), data, data + n);
+        if (more) b.insert(b.end(), more, more + m);
+        wire.Put(lobby::kData, b);
+    };
+    const auto greet = [&] {
+        exchange = std::make_unique<lobby::Exchange>(secret, host);
+        met = false;
+        since = GetTickCount64();
+        if (!host) say(kIAm, exchange->Public().data(), lobby::kGroupBytes);
+    };
+    const auto sendAway = [&] { wire.Put(lobby::kSendAway, {}); exchange.reset(); since = 0; };
+    // The game itself, once both have proved themselves. True: the guest is gone, and the lobby waits for the next.
+    const auto play = [&] {
+        lobby::Line line(wire, *exchange);
+        Peer peer(ss, std::move(s), nullptr, {}, &line);
+        const PeerEnd end = peer.Run();
+        int away = Session::Nobody;
+        {
+            std::lock_guard<std::mutex> l(ss.mu);
+            away = ss.sendAway.exchange(Session::Nobody);
+            // A guest who proves himself and then says nothing useful must not be able to close the lobby.
+            if (host && !ss.stop && !line.Lost() && (away != Session::Nobody || ss.keep || !end.connected)) {
+                ss.NextGuest();
+                if (away == Session::Nobody) ss.error = line.Why();
+            } else {
+                away = -1;
+            }
+        }
+        if (away < 0) {
+            ss.Set(NetState::Closed, !line.Why().empty() ? line.Why() : end.connected ? end.why : "The other player disconnected.");
+            return false;
+        }
+        s = peer.Back();
+        if (WSAEventSelect(s.Get(), ev.Get(), FD_READ | FD_WRITE | FD_CLOSE) != 0) { fail(kLostServer); return false; }
+        if (!line.Left()) wire.Put(lobby::kSendAway, away == Session::ForGood ? Bytes{1} : Bytes{});
+        exchange.reset();
+        since = 0;
+        heard = pinged = GetTickCount64();
+        return true;
+    };
+
+    while (!ss.stop) {
+        ResetEvent(ev.Get());
+        for (;;) {
+            if (!in) {
+                uint8_t answer = 0;
+                const auto got = wire.ReadAnswer(answer);
+                if (got == lobby::Wire::Got::Nothing) break;
+                if (got == lobby::Wire::Got::NotAServer) { fail(kNotThere); return; }
+                if (got == lobby::Wire::Got::Gone) { fail(kNoAnswer); return; }
+                if (answer != lobby::kYes) { fail(lobby::AnswerText(answer)); return; }
+                in = true;
+                heard = GetTickCount64();
+                if (host) ss.Set(NetState::Listening);
+                else greet();
+                continue;
+            }
+            uint8_t kind = 0;
+            Bytes said;
+            const auto got = wire.Read(kind, said);
+            if (got == lobby::Wire::Got::Nothing) break;
+            if (got != lobby::Wire::Got::Some) { fail(kLostServer); return; }
+            heard = GetTickCount64();
+            if (kind == lobby::kEnd) { fail(lobby::EndText(said.empty() ? uint8_t(0) : said[0])); return; }
+            if (kind == lobby::kCame && host) greet();
+            if (kind == lobby::kLeft) {
+                if (!host) { fail("The lobby was closed."); return; }
+                exchange.reset();
+                since = 0;
+            }
+            if (kind != lobby::kData || !exchange || said.empty()) continue;
+
+            // From the other player, who may be anyone until the proof.
+            const auto bad = [&] {
+                if (host) { sendAway(); return false; }
+                fail("The host's game didn't answer as it should. Use the same version of the mod.");
+                return true;
+            };
+            if (said[0] == kIAm && !met) {
+                if (said.size() >= 2 && said[1] != lobby::kVersion) {
+                    if (host) say(kIAm, nullptr, 0);        // so that they see it too
+                    const char* why = "The other player has a different version of the mod. Use the same one.";
+                    if (!host) { fail(why); return; }
+                    sendAway();
+                    ss.Set(NetState::Listening, why);
+                    continue;
+                }
+                if (said.size() != 2 + lobby::kGroupBytes + (host ? 0 : kEcho)) { if (bad()) return; continue; }
+                // An answer that the host gave to somebody before us.
+                if (!host && std::memcmp(said.data() + 2 + lobby::kGroupBytes, exchange->Public().data(), kEcho) != 0) continue;
+                const Bytes theirs(said.begin() + 2, said.begin() + 2 + lobby::kGroupBytes);
+                if (!exchange->Meet(theirs)) { if (bad()) return; continue; }
+                met = true;
+                if (host) say(kIAm, exchange->Public().data(), lobby::kGroupBytes, theirs.data(), kEcho);
+                else say(kProves, exchange->MyProof().data(), 32);
+            } else if (said[0] == kProves && met && said.size() == 1 + 32) {
+                const bool right = exchange->Proves(said.data() + 1);
+                if (right) {
+                    if (host) say(kProves, exchange->MyProof().data(), 32);
+                    if (play()) continue;
+                    return;
+                }
+                if (!host) {
+                    fail(place.open ? "The encrypted connection didn't work. Try again."
+                                    : "The host doesn't know the password, so this is somebody else's lobby.");
+                    return;
+                }
+                const uint8_t none = 1;         // they typed a password, and there is none
+                say(kWrongPassword, &none, place.open ? 1 : 0);
+                sendAway();
+                if (place.open) continue;       // nothing to guess here
+                if (++wrong >= lobby::kMaxWrong) {
+                    wire.Flush();
+                    fail("Too many wrong passwords, so the lobby was closed. Create it again with a new name and password.");
+                    return;
+                }
+                ss.Set(NetState::Listening, "Wrong passwords so far: " + std::to_string(wrong) +
+                                            ". If it goes on, choose a new name and password.");
+            } else if (said[0] == kWrongPassword && !host && met) {
+                fail(place.open ? "This lobby needs a password. Type it."
+                     : said.size() == 2 && said[1] == 1 ? "This lobby has no password. Leave that empty."
+                     : "Wrong password. Spaces count, capital letters don't.");
+                return;
+            } else if (bad()) {
+                return;
+            }
+        }
+
+        const uint64_t now = GetTickCount64();
+        if (in && host) wire.Tell(ss.game);
+        if (!in && now - start >= kAnswerMs) { fail(kOddAnswer); return; }
+        if (since && now - since >= kAnswerMs) {
+            if (!host) { fail("The host's game doesn't answer. Try again."); return; }
+            sendAway();
+        }
+        if (in && now - heard >= kLobbySilenceMs) { fail(kLostServer); return; }
+        if (in && now - pinged >= kLobbyPingMs) { pinged = now; wire.Put(lobby::kPing, {}); }
+        if (!wire.Flush()) { fail(kLostServer); return; }
+        Wait(ss, ev.Get(), kTickMs);
+    }
+    wire.Flush();
+}
+
+// An address as Windows wants it, without spaces around it. Empty if it can't be one.
+std::wstring Wide(const std::string& typed) {
+    const size_t a = typed.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return {};
+    const std::string h = typed.substr(a, typed.find_last_not_of(" \t\r\n") - a + 1);
+    wchar_t w[256];
+    const int n = h.size() > 255 ? 0 : MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, h.data(), int(h.size()), w, 255);
+    return std::wstring(w, size_t(std::max(n, 0)));
+}
+
+class LobbyBrowser final : public ILobbyBrowser {
+public:
+    ~LobbyBrowser() override { Forget(); }
+
+    void Ask(const std::string& typed, uint16_t port) override {
+        const std::wstring server = Wide(typed);
+        if (look_ && server == server_ && port == port_) {
+            if (Get().asking) return;
+        } else {                            // another server: nothing of the last one counts
+            Forget();
+            look_ = std::make_shared<Look>();
+            server_ = server;
+            port_ = port;
+        }
+        Look& look = *look_;
+        std::lock_guard<std::mutex> l(look.ss.mu);
+        if (server.empty() || !port) { look.list.error = "Enter the address of the lobby server."; return; }
+        try {
+            std::thread([look = look_, server, port] {
+                std::vector<ListedLobby> lobbies;
+                std::string why = "The connection failed.";
+                try {
+                    WinsockScope ws;
+                    why = ws.ok ? RunList(look->ss, server, port, lobbies) : "Windows networking isn't available.";
+                } catch (...) {}
+                std::lock_guard<std::mutex> done(look->ss.mu);
+                look->list.asking = false;
+                look->list.known = why.empty();
+                look->list.lobbies = std::move(lobbies);
+                look->list.error = why;
+            }).detach();
+            look.list.asking = true;
+        } catch (...) {
+            look.list.error = "Couldn't start networking.";
+        }
+    }
+
+    LobbyList Get() const override {
+        if (!look_) return {};
+        std::lock_guard<std::mutex> l(look_->ss.mu);
+        return look_->list;
+    }
+
+private:
+    struct Look { Session ss; LobbyList list; };        // ss only to stop it, and for its lock
+    void Forget() {
+        if (!look_) return;
+        look_->ss.stop = true;
+        SetEvent(look_->ss.wake.Get());
+        look_.reset();
+    }
+    std::shared_ptr<Look> look_;
+    std::wstring server_;
+    uint16_t port_ = 0;
+};
+
 // ------------------------------------------------------------ INet
 class Net final : public INet {
 public:
-    explicit Net(const Options& o) : opt_(o) {}
+    explicit Net(const Options& o, std::shared_ptr<Session> initial = {}) : opt_(o), ss_(std::move(initial)) {}
     ~Net() override { Close(); }
 
     bool SetJoinCode(const std::string& code) override {
@@ -901,23 +1253,69 @@ public:
         badCode_ = !blank && code_.empty();
         return !badCode_;
     }
-    void SetLocalOnly(bool on) override { opt_.loopbackOnly = on; }
+    void SetLocalOnly(bool on) override { opt_.loopbackOnly = on; opt_.internet = !on; }
 
     bool Host(uint16_t port) override {
         if (port == 0) return Reject("Pick a port between 1 and 65535.");
+        if (opt_.internet && code_.empty() && !badCode_) return Reject("Hosting for other PCs needs a join code.");
         return Launch(NetState::Listening, [port](Session& ss) { RunHost(ss, port); });
     }
 
     bool Join(const std::string& host, uint16_t port) override {
         if (port == 0) return Reject("Pick a port between 1 and 65535.");
-        const size_t a = host.find_first_not_of(" \t\r\n");
-        if (a == std::string::npos) return Reject("Enter the host's address.");
-        const std::string h = host.substr(a, host.find_last_not_of(" \t\r\n") - a + 1);
-        wchar_t w[256];
-        const int n = h.size() > 255 ? 0
-            : MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, h.data(), int(h.size()), w, 255);
-        if (n <= 0) return Reject("That address isn't valid.");
-        return Launch(NetState::Connecting, [name = std::wstring(w, size_t(n)), port](Session& ss) { RunJoin(ss, name, port); });
+        if (host.find_first_not_of(" \t\r\n") == std::string::npos) return Reject("Enter the host's address.");
+        const std::wstring name = Wide(host);
+        if (name.empty()) return Reject("That address isn't valid.");
+        return Launch(NetState::Connecting, [name, port](Session& ss) { RunJoin(ss, name, port); });
+    }
+
+    bool Lobby(bool create, const LobbyPlace& p) override {
+        const std::wstring server = Wide(p.server);
+        if (server.empty() || p.port == 0) return Reject("Enter the address of the lobby server.");
+        LobbyPlace place = p;
+        place.name = lobby::CleanName(p.name);
+        place.password = p.open ? std::string() : lobby::CleanPassword(p.password);
+        if (place.name.empty()) return Reject("Enter a name for the lobby.");
+        if (create && p.listed && lobby::ListName(p.name).empty()) return Reject("A name in the list can only have letters, digits, spaces and simple signs like - . ! ?");
+        // Never open to anyone just because the password was forgotten.
+        if (place.password.empty() && !p.open) return Reject("The password needs at least " + std::to_string(lobby::kMinPassword) + " characters.");
+        badCode_ = false;                               // no code here
+        return Launch(NetState::Connecting, [=](Session& ss) {
+            try { RunLobby(ss, create, server, place); }
+            catch (const std::runtime_error&) { ss.Set(NetState::Failed, "Windows refused a part of the encryption, so the lobby can't be used on this PC."); }
+        });
+    }
+
+    void SetLobbyGame(LobbyGame game) override {
+        game_ = game;
+        if (ss_ && ss_->game.exchange(game) != game) SetEvent(ss_->wake.Get());
+    }
+    void KeepLobby(bool on) override {
+        if (!ss_ || ss_->keep == on) return;
+        std::lock_guard<std::mutex> l(ss_->mu);
+        if (on || !ss_->accepted || (ss_->state == NetState::Connected && ss_->CurrentGuest()))
+            ss_->keep = on;
+    }
+    void SendAway(uint32_t guest, bool forGood) override {
+        if (!ss_) return;
+        {
+            std::lock_guard<std::mutex> l(ss_->mu);
+            if (ss_->state != NetState::Connected || !ss_->mine || ss_->guests != guest) return;    // gone already
+            ss_->sendAway = forGood ? Session::ForGood : Session::This;
+            ss_->NextGuest();
+        }
+        SetEvent(ss_->wake.Get());
+    }
+    uint32_t Guests() const override {
+        if (!ss_) return 0;
+        std::lock_guard<std::mutex> l(ss_->mu);
+        return ss_->guests;
+    }
+    uint32_t AcceptGuest() override {
+        if (!ss_) return 0;
+        std::lock_guard<std::mutex> l(ss_->mu);
+        ss_->accepted = ss_->guests;
+        return ss_->guests;
     }
 
     void Send(const Message& m) override {
@@ -925,9 +1323,7 @@ public:
         const std::vector<uint8_t> f = Encode(m);
         {
             std::lock_guard<std::mutex> l(ss_->mu);
-            if (ss_->state != NetState::Connected) return;
-            // Newer positions follow at once. Never let them hold up the game messages.
-            if (m.type == MsgType::Flight && ss_->behind) return;
+            if (ss_->state != NetState::Connected || !ss_->CurrentGuest()) return;
             if (ss_->out.size() + f.size() > kMaxOutBytes) ss_->outOverflow = true;
             else ss_->out.insert(ss_->out.end(), f.begin(), f.end());
         }
@@ -939,7 +1335,7 @@ public:
         bool resume = false;
         {
             std::lock_guard<std::mutex> l(ss_->mu);
-            if (ss_->in.empty()) return false;
+            if (ss_->in.empty() || !ss_->CurrentGuest()) return false;
             out = std::move(ss_->in.front().first);
             ss_->inBytes -= ss_->in.front().second;
             ss_->in.pop_front();
@@ -969,7 +1365,7 @@ public:
     }
 
 private:
-    bool Reject(const char* why) {
+    bool Reject(const std::string& why) {
         Close();
         ss_ = std::make_shared<Session>();
         ss_->Set(NetState::Failed, why);
@@ -984,6 +1380,7 @@ private:
         auto ss = std::make_shared<Session>();
         ss->opt = opt_;
         ss->code = code_;
+        ss->game = game_;
         ss->state = first;
         try {
             std::thread([ss, run] {
@@ -1005,11 +1402,13 @@ private:
     Options opt_;
     std::string code_;
     bool badCode_ = false;
+    LobbyGame game_ = LobbyGame::Later;
     std::shared_ptr<Session> ss_;
 };
 
 } // namespace
 
+std::unique_ptr<ILobbyBrowser> CreateLobbyBrowser() { return std::make_unique<LobbyBrowser>(); }
 std::unique_ptr<INet> CreateNet() { return std::make_unique<Net>(Options{}); }
 
 std::string FormatJoinCode(const std::string& code) { return NormalizeCode(code); }
@@ -1030,8 +1429,18 @@ std::string GenerateJoinCode() {
 std::unique_ptr<INet> CreateNetForTest(uint32_t pingMs, uint32_t silenceMs, uint32_t handshakeMs) {
     Options o;
     o.loopbackOnly = true;
+    o.internet = false;
     o.pingMs = pingMs;
     o.silenceMs = silenceMs;
+    o.handshakeMs = handshakeMs;
+    return std::make_unique<Net>(o);
+}
+// The same for hosting on the open internet, still on 127.0.0.1 only.
+std::unique_ptr<INet> CreateInternetNetForTest(double checksPerSecond, int maxWrong, uint32_t handshakeMs) {
+    Options o;
+    o.loopbackOnly = o.internet = true;
+    o.checksPerSecond = checksPerSecond;
+    o.maxWrong = maxWrong;
     o.handshakeMs = handshakeMs;
     return std::make_unique<Net>(o);
 }

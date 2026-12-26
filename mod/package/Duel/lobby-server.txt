@@ -1,0 +1,1 @@
+# The lobby server that Peggle uses if you type no other: one line below, a name or an IPv4 address, a port only if it is not 27600. Example: lobby.example.com

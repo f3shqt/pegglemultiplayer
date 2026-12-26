@@ -1,5 +1,8 @@
 # New two-player modes for the Peggle mod
 
+> Written while the mod was a race ("1v1") and co-op, with both players on boards of their own. Those are gone; the mod
+> is Peggle's own Duel and 8-ball pool now. Kept for the ideas only: what this says about the code is out of date.
+
 Ideas only. None of this has been built or played.
 
 **Build first: First to 13.** It is co-op's shared board turned into a race, so most of the code exists.

@@ -1,112 +1,130 @@
 # Peggle Multiplayer
 
-A mod for Peggle Deluxe 1.01 on Steam that lets two people play together online. Each of you needs a
-Windows PC and your own copy of the game.
+This is a mod for Peggle Deluxe that lets two people play Peggle's Duel against each other online, each on
+their own PC. There is also a pool table in it, because why not. I made it for fun.
 
-<img src="docs/screenshots/1v1.png" width="800" alt="A 1v1 match in Peggle. Sam's ball is falling and several pegs are lit. A small copy of Alex's board is shown next to the ball launcher, and a message says Incoming: 5.">
+<img src="docs/screenshots/duel.png" width="640" alt="A Duel on level 1-1 in Peggle. Bjorn has 11,510 points and 5 balls left, Splork has 0 points and 6 balls and is about to shoot.">
 
-*1v1 on Sam's screen. The small board at the top is Alex's. Five of Sam's blue pegs are waiting to
-turn orange because of Alex's shots.*
+**Duel** is the one that is already in Peggle, with its rules: 6 balls each, one shot after the other, on the
+same board. When it is your friend's turn you see their cannon move and their ball fall. One thing is
+different: if your ball hits a peg and then lands in the bucket, you go again. The host can switch that off,
+and can change other things too, such as the number of balls or a time limit.
 
-- **1v1:** you both play the same board, each in your own game. The first to clear the orange pegs
-  wins. Big shots turn some of the other player's blue pegs orange.
-- **Co-op:** you both shoot at the same time on one board, with 12 balls to share. You can see your
-  partner's ball.
+**Chaos Mode** is a switch for Duel, off unless you want it. Peggle's Lucky Spin wheel turns before the game
+and picks one of 21 effects, such as Lights Out, Bumper Cars or Twin Cannons. With **Setup** it can also spin
+every round, every turn or every ball, with up to 8 wheels at once, and the effects can stack. 8 wheels are
+not meant to be fair.
 
-It has been played between two PCs over the internet in both modes. It is still an early version, so
-look at the [known problems](#known-problems) before you start.
+<img src="docs/screenshots/lobby.png" width="420" alt="The Duel lobby: the two players, the game, the switch for Chaos Mode, the characters, the level and the Ready to play button.">
 
-**[Download PegglePvP.zip](https://github.com/f3shqt/pegglemultiplayer/releases/latest)**
+**8-ball pool** is on a table inside Peggle, with orange and blue balls. The first ball you pot after the
+break gives you your color. Pot all of yours, then the 8-ball.
 
-## How to play
+<img src="docs/screenshots/pool.png" width="640" alt="The pool table. It is the player's turn, with 30 seconds on the clock. The player has blue and the opponent has orange.">
 
-1. Both of you download the same version of `PegglePvP.zip`, right-click it and choose
-   **Extract All**.
-2. Run `PeggleLauncher.exe` from the extracted folder. It starts Peggle through Steam and loads the
-   mod when you reach the main menu.
-3. Click **Multiplayer** on the main menu, where Duel used to be, or press **F8**.
-4. One of you hosts and sends the other an address and a 5-character code. Hosting takes some setup
-   the first time: [follow these steps](mod/README.md#hosting).
-5. The other player fills in **Address** and **Code** and clicks **Join**.
-6. The host opens a level, presses F8, picks **1v1** or **Co-op** and clicks **Start**. The level
-   opens on both PCs.
+## What you need
 
-<img src="docs/screenshots/menu.png" width="514" alt="The Multiplayer menu, with boxes for name, code, address and port, buttons for 1v1, Co-op, Attacks, Host and Join, and a button for Peggle's own Duel.">
+- Two Windows PCs. The mod was made on Windows 10.
+- Peggle Deluxe 1.01 from Steam on both. Peggle Nights doesn't work.
+- The same version of the mod on both.
 
-Play in a window, not in Peggle's full screen. If you want it bigger, there is a
-[borderless add-on](mod/README.md#larger-view). Use the launcher every time, because the mod is gone
-once Peggle closes. Peggle's own Duel is still there, at the bottom of the Multiplayer menu.
+## Install
 
-The mod changes no game files, and matches don't count towards your scores or progress. To remove it,
-close Peggle and delete the folder and the zip.
+1. Download `PeggleMultiplayer.zip` from the [releases](https://github.com/f3shqt/pegglemultiplayer/releases/latest).
+2. Right-click it, choose **Extract All** and keep the files together.
+3. Run `PeggleLauncher.exe`. It starts Peggle through Steam and loads the mod once you are in the main menu.
+4. Click **Multiplayer**, where Duel used to be, or press **F8**.
 
-### 1v1 rules
+Do that every time you want to play: when Peggle closes, the mod is gone. Peggle's own Duel on one PC is still
+there, at the bottom of the Multiplayer menu. To get rid of the mod, close Peggle and delete the folder and
+the zip.
 
-- A shot that hits 8 pegs sends 1 orange peg to the other player. 14 pegs send 2, 20 send 3 and 28
-  send 4. Hitting 5 or more orange pegs in one shot adds 1, but a shot never sends more than 4.
-- Pegs sent to you turn orange after your next shot, up to 4 at a time. Hit a green peg with that shot
-  to block all that are waiting. A big shot of your own cancels some of them first.
-- If you both run out of balls, the player with fewer orange pegs left wins, then the higher score.
-- Leaving or restarting the level loses the match.
-- The host can turn attacks off for a plain race.
-- **F9** changes when the small board is shown.
+## Windows or your antivirus complains
 
-### Co-op rules
+That can happen. The launcher isn't signed, and it puts code into a game that is running, which is also what
+a lot of malware does. I can't prove to you from here that this one is harmless. So:
 
-<img src="docs/screenshots/co-op.png" width="800" alt="A co-op match in Peggle. Sam is aiming while Alex's ball, tinted and with a short trail, is near the left edge of the board. Sam's badge shows 13 orange pegs and 9 shared balls left.">
+- Don't switch your antivirus off for this mod, and don't make an exception for it. If it blocks or removes a
+  file, leave it at that.
+- Some scanners flagged the launcher of an older version, v0.3.1:
+  [14 of 70 on VirusTotal](https://www.virustotal.com/gui/file/bb476138d843ff429ca44306afcd464e9f4692fd23827d11eed9ad23c3ba984f),
+  including Microsoft. Expect the same of this one.
+- If you aren't sure about the files, don't run them. The source is all here: look through it yourself, or
+  [build it yourself](mod/README.md#build). You can also
+  [check that your download was built from it](mod/README.md#check-a-download).
 
-*Co-op on Sam's screen. The tinted ball with a trail on the left is Alex's.*
+## Play
 
-- Every shot takes a ball from the shared 12, and free balls go back in.
-- You win together when all the orange pegs are gone, and lose when the balls run out.
-- If your partner leaves, you can finish the level alone.
+### Without a friend
 
-In both modes you play as Bjorn with Super Guide, and there is no coin flip to win back the ball after
-a shot that hits nothing.
+Click **Play the bot**, choose how good it should be and click **Start**. It plays Duel, with or without
+Chaos Mode, and pool. It needs no internet.
 
-## Known problems
+### With ngrok
 
-- If you host, leave **Address** empty. Pasting the ngrok address there also changes the port you host
-  on, and your friend can't connect. If it happened, set **Port** back to 27500.
-- The option for hosting through ngrok is off each time you start Peggle. Turn it on before you click
-  Host.
-- In co-op, the pegs your partner hits only disappear between your own shots, so you may both aim at
-  the same ones.
-- If the other player leaves after a finished match, you may see "Disconnected" instead of the result.
+ngrok gives the host's PC an address on the internet for as long as it runs. Only the host needs it. You need
+an account there, and they ask for a card, also on the free plan.
 
-For anything else, see the [error messages](mod/README.md#error-messages).
+1. The host runs `ngrok tcp 27500` in a command window and leaves it open.
+2. In the Multiplayer menu the host leaves **Use ngrok** on, clicks **Host**, and sends the friend the address
+   on ngrok's **Forwarding** line and the code that Peggle shows.
+3. The friend pastes the address under **Friend's address**, with the number at the end, types the code and
+   clicks **Join**.
+4. The host picks the game, you both click **Ready to play**, and it starts.
+5. The host closes the ngrok window afterwards. While it is open, anyone on the internet can knock on that one
+   port. Without the code they don't get in.
 
-## Safety
+[More about hosting](mod/README.md#host-a-friend), also at home or with Tailscale.
 
-The launcher is not signed, and it adds code to a running game. Malware does that too, so Windows or
-your antivirus may warn about it or block it. Leave your antivirus on. If you are not sure about the
-files, don't run them, or [build them yourself](mod/README.md#build). Matches are not encrypted. See
-[Safety](mod/README.md#safety) for the details.
+### Through a lobby
 
-VirusTotal results for v0.3.1 on 25 December 2026:
+If one of you runs a [small lobby server](mod/docs/LOBBY_SERVER.md), neither needs ngrok, and you don't see each
+other's IP address. Type the server's address under **Server**. One of you clicks **Create lobby**, the other
+clicks **Join lobby**, picks it from the list and types the password.
 
-| File | Flagged by |
-|---|---|
-| [PegglePvP.zip](https://www.virustotal.com/gui/file/194359c22c4056f1d864e2441959d9c61842bcce24d37d24830954b990189fe8) | 10 of 67 |
-| [PeggleLauncher.exe](https://www.virustotal.com/gui/file/bb476138d843ff429ca44306afcd464e9f4692fd23827d11eed9ad23c3ba984f) (in the zip) | 14 of 70, including Microsoft |
-| [PegglePvP.dll](https://www.virustotal.com/gui/file/241ea24337863b7873d387a6b995f85da0db9b08c4c50bef94af3682c165e65d) (the mod, in the zip) | 0 of 69 |
-| [PeggleBorderless.zip](https://www.virustotal.com/gui/file/925ab2762403a91d44552d301d6971252a7a1cfc6d327f9e0bfe73a99ae95d11) | 0 of 66 |
+With a password, only someone who knows it gets in, and the server can't read the game. Without one, anyone who
+can reach the server can join. You can **Kick** someone in your lobby, and they can't come back into it.
 
-The launcher puts the mod into the running game, which malware also does. We think these are false alarms.
-GitHub builds the zip from the source here, and you can [check that yours is that file](mod/README.md#check-a-download).
+## Picture
 
-## What comes next
+The mod adds switches to Peggle's own Options. **Sharp Pictures** draws the game in the size of your screen,
+**Uncap Framerate** matches your monitor's refresh rate, and **Borderless** makes Fullscreen a window that fills
+the screen. Those three are on at first. **Widescreen** fills a 16:9 screen without stretching the board.
+Shots stay the same with all of them. [All switches](mod/README.md#switches)
 
-The plan is to make Peggle's own turn-based Duel playable online and use that as the main mode. A map
-builder may come later.
+## What it doesn't do
 
-## Source and credits
+- More than two players.
+- Carry on after the connection is lost. That game is over, and you start again.
+- All ten characters. Claude, Warren and Master Hu are missing: I haven't checked that their powers come out the
+  same on both PCs.
+- The race and the co-op of the first versions (up to v0.3.1). They are gone; the mod is about Duel and pool now.
+- Encrypt a game over ngrok. ngrok, or whoever else carries it, could read or change it, so don't write anything
+  private in the name box. Games in a lobby are encrypted.
+- Touch your save or the game's files. Online games don't count for your scores or progress.
 
-The code is in [`mod`](mod), with [how it works](mod/README.md#how-it-works) and
-[how to build it](mod/README.md#build). There are no game files in this repository. The pictures on
-this page were taken against the practice bot that comes with the source.
+## Build it
+
+You need Visual Studio 2022 with C++, CMake, and the source of [MinHook](https://github.com/TsudaKageyu/minhook).
+In the folder `mod`:
+
+```powershell
+.\build.ps1 -MinHookDir C:\src\minhook -Test
+.\package.ps1
+```
+
+The first command builds the mod and runs its tests, which takes a while. The second one makes the zip in
+`mod\dist`. There are no game files in here. The mod uses the pictures of the Peggle on your PC while it runs.
+
+## Licence
+
+[MIT](LICENSE): do what you like with the code, as long as you keep my copyright notice and the licence with it.
+That goes for my code, not for Peggle or its pictures, which aren't mine. MinHook has its own licence, which is
+in the zip.
+
+## Thanks
 
 - [Haggle](https://github.com/PeggleCommunity/haggle), whose research into Peggle's code this builds on
-- [MinHook](https://github.com/TsudaKageyu/minhook), used for hooking
+- [MinHook](https://github.com/TsudaKageyu/minhook), which the mod uses to hook into the game
 
-Not affiliated with PopCap Games or Electronic Arts.
+The pictures are from test runs on one PC. This has nothing to do with PopCap or Electronic Arts.

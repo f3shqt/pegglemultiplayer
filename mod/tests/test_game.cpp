@@ -1,8 +1,8 @@
 // Offline test for game.cpp. It never opens the game: it places a saved copy of
 // the game's memory (popcapgame1.exe 1.01, 0x2F1000 bytes from 0x400000) at the
 // game's own address in this process, installs the hooks there, and drives them
-// with fake objects. The game's own set, smart pointer, random and text
-// functions run for real; anything bigger is replaced with a stub.
+// with fake objects. The game's own smart pointer, random and text functions run
+// for real; anything bigger is replaced with a stub. test_duel_game plays whole Duels.
 //
 //   test_game <memory image>     Without an image the test is skipped.
 //
@@ -50,12 +50,6 @@ struct World {
         At<int>(B(), 0xB4) = 2;
         At<void*>(B(), 0x154) = L();
         At<void*>(L(), 0x104) = B();
-        for (int set : {0x358, 0x364}) {
-            void* head = calloc(1, 0x14);
-            At<void*>(head, 0) = At<void*>(head, 4) = At<void*>(head, 8) = head;
-            At<uint8_t>(head, 0x10) = At<uint8_t>(head, 0x11) = 1;
-            At<void*>(L(), set + 4) = head;
-        }
         // One block, so that the address order is known.
         pegs.emplace_back(count * 0x150);
         infos.resize(count);
@@ -73,14 +67,13 @@ struct World {
             At<float>(peg, 0x140) = 50.0f + 60 * (i % 12);
             At<float>(peg, 0x144) = 150.0f + 40 * (i / 12);
             At<void*>(nodes[i + 1].data(), 8) = peg;
-            void* where[3];
-            Call<void*>(kSetInsert, logic.data() + 0x364, static_cast<void*>(where), &peg);
         }
         for (int i = 0; i <= count; ++i)
             At<void*>(nodes[i].data(), 0) = nodes[(i + 1) % (count + 1)].data();
         At<void*>(L(), 0x344) = nodes[0].data();
         At<int>(L(), 0x348) = count;
-        At<int>(L(), 0x17C) = 10;
+        At<int>(L(), 0x17C) = 6;
+        for (int name : {0x18C, 0x1A8}) At<uint32_t>(L(), name + 0x18) = 15;   // two empty strings
         At<int>(L(), 4) = PreShot;
         *reinterpret_cast<void**>(kAppPtr) = A();
     }
@@ -91,33 +84,11 @@ struct World {
         for (size_t i = 0; i < infos.size(); ++i) s += static_cast<char>('0' + Type(static_cast<int>(i)));
         return s;
     }
-    static int CountNodes(void* node, std::vector<void*>& keys) {
-        if (At<uint8_t>(node, 0x11)) return 0;
-        const int left = CountNodes(At<void*>(node, 0), keys);
-        keys.push_back(At<void*>(node, 0xC));
-        return left + 1 + CountNodes(At<void*>(node, 8), keys);
-    }
-    // Both sets are sorted, sized right and match the peg types.
-    bool SetsAgree() {
-        for (int set : {0x358, 0x364}) {
-            std::vector<void*> keys;
-            CountNodes(At<void*>(At<void*>(L(), set + 4), 4), keys);
-            if (static_cast<int>(keys.size()) != At<int>(L(), set + 8)) return false;
-            if (!std::is_sorted(keys.begin(), keys.end())) return false;
-            for (void* k : keys)
-                if ((At<int>(At<void*>(k, 0xD0), 0x10) == Orange) != (set == 0x358)) return false;
-        }
-        return At<int>(L(), 0x360) + At<int>(L(), 0x36C) == static_cast<int>(infos.size());
-    }
 };
 World* g_world = nullptr;
 
 // ---- stubs for the originals behind the hooks
 int __fastcall SBeginShot(void* l, void*, int) { Log('b'); At<int>(l, 4) = 2; return 0; }
-void __fastcall SPegHit(void*, void*, void*, void* peg, int) { At<uint8_t>(At<void*>(peg, 0xD0), 0x14) = 1; }
-void __fastcall SStartFever(void* l, void*) { At<uint8_t>(l, 0xF6) = 1; }
-void __fastcall SPostShot(void*, void*) { Log('p'); }
-bool __fastcall SCoinFlip(void*, void*) { return true; }
 void __fastcall SBeginTurn2(void* l, void*) { At<int>(l, 4) = At<uint8_t>(l, 0xF5) ? 0 : PreShot; }
 void __fastcall SDoLevelDone(void* l, void*) { Log('d'); At<int>(l, 4) = LevelDone; }
 void __fastcall SUpdateLevelDone(void*, void*) { Log('u'); }
@@ -164,26 +135,34 @@ void Redirect(uint32_t from, void* to) {
     *reinterpret_cast<int32_t*>(p + 1) = static_cast<int32_t>(reinterpret_cast<intptr_t>(to) - (from + 5));
 }
 
-ShotResult g_last;
-BoardState g_atClear;
 Events TestEvents() {
     Events e;
-    e.onFrame = [] {};
-    e.onLevelLoaded = [] { Log('L'); };
-    e.onLevelAborted = [] { Log('A'); };
-    e.onShotStarted = [] { Log('B'); };
-    e.onShotFinished = [](const ShotResult& r) { g_last = r; Log('F'); throw 1; };  // must not escape
-    e.onBoardCleared = [] { ReadBoard(g_atClear); Log('W'); };
-    e.onOutOfBalls = [] { Log('X'); };
+    e.onFrame = [] { throw 1; };            // must not escape
     return e;
+}
+
+uint32_t g_draws = 0, g_drawSeed = 0;
+DuelRules TestRules() {
+    DuelRules r;
+    r.character = {3, 5};
+    r.names = {"Ann", "Ben"};
+    r.ready = [] { CHECK(DuelLoading()); Log('L'); };
+    r.turn = [] { CHECK(!DuelLoading()); Log('T'); };
+    r.again = [] { Log('G'); };
+    r.over = [] { Log('E'); throw 1; };     // must not escape
+    r.firing = [](void* logic) { CHECK(logic == g_world->L()); Log('i'); };
+    r.shot = [] { Log('B'); };
+    r.draw = [](uint32_t what) { return g_drawSeed ^ 0x9E3779B9u * (++g_draws * 8 + what); };
+    r.frame = [] {};
+    r.closed = [] { Log('A'); };
+    return r;
 }
 
 LONG WINAPI Inc(LONG volatile* p) { return InterlockedIncrement(p); }
 LONG WINAPI Dec(LONG volatile* p) { return InterlockedDecrement(p); }
 
 void UseStubs() {
-    oBeginShot = SBeginShot; oPegHit = SPegHit; oStartFever = SStartFever; oUpdatePostShot = SPostShot;
-    oCoinFlip = SCoinFlip; oBeginTurn2 = SBeginTurn2; oDoLevelDone = SDoLevelDone;
+    oBeginShot = SBeginShot; oBeginTurn2 = SBeginTurn2; oDoLevelDone = SDoLevelDone;
     oUpdateLevelDone = SUpdateLevelDone; oUpdateFiring = SFiring; oTutorial = STutorial;
     oBoardButton = SButton; oBoardChar = SChar; oUpdateFrames = SFrame; oLostFocus = SLost; oGotFocus = SGot;
     oCharacterPicker = SPicker; oProgress = SProgress; oIsNewestLevel = SNewest;
@@ -192,34 +171,34 @@ void UseStubs() {
 }
 
 // Hooks are called at the game's address, so the patched code runs too.
-void Hit(World& w, int peg) { Call(kPegHit, w.L(), static_cast<void*>(nullptr), w.Peg(peg), 0); }
-void NextTurn(World& w, int from) { At<int>(w.L(), 4) = from; Call(kBeginTurn2, w.L()); }
+void NextTurn(World& w) { At<int>(w.L(), 4) = 6; Call(kBeginTurn2, w.L()); }
 
 void Load(World& w, uint32_t seed) {
     g_world = &w;
     LevelRef ref;
-    ref.stage = 1; ref.level = 2; ref.seed = seed;
-    CHECK(StartLevel(ref));
+    ref.stage = 1; ref.level = 2; ref.seed = g_drawSeed = seed;
+    g_draws = 0;
+    CHECK(StartDuel(ref, TestRules()) && DuelBoard() == w.B());
     Call(kInitLevel, w.L(), 1, 0, 0);
-    NextTurn(w, 8);
+    NextTurn(w);
 }
 
 // ---- tests
 void TestCheckImage(const std::vector<uint8_t>& good) {
     std::string error;
     CHECK(CheckImage(good.data(), error));
-    CHECK(sizeof kSignatures / sizeof *kSignatures == 50);
+    CHECK(sizeof kSignatures / sizeof *kSignatures == 51);
     for (const Hook& h : g_hooks) {
         bool listed = false;
         for (const Signature& s : kSignatures) listed |= s.address == h.target;
         CHECK(listed);
     }
     std::vector<uint8_t> bad = good;
-    bad[kPegHit - kImageBase + 6] ^= 1;
-    CHECK(!CheckImage(bad.data(), error) && error.find("46F480") != std::string::npos);
+    bad[kEndShot - kImageBase + 6] ^= 1;
+    CHECK(!CheckImage(bad.data(), error) && error.find("470A50") != std::string::npos);
     bad = good;
-    bad[kPegHit - kImageBase] = 0xE9;       // hooked by another mod
-    bad[kPegHit - kImageBase + 1] ^= 0x55;
+    bad[kEndShot - kImageBase] = 0xE9;       // hooked by another mod
+    bad[kEndShot - kImageBase + 1] ^= 0x55;
     CHECK(CheckImage(bad.data(), error));
     bad = good;
     bad[0xF0 + 8] ^= 1;
@@ -242,6 +221,73 @@ void TestInstall(const std::vector<uint8_t>& good) {
     CHECK(Install(TestEvents(), error));                    // and again
 }
 
+// The game's own function that shows the picture (4DED10), full screen 1920x1080 with bars, with a
+// made-up display. The surface is told where to fill; a real one would write there.
+struct Shown { RECT copied; std::vector<RECT> bars; };
+Shown g_shown;
+POINT g_origin;
+void __fastcall NoSection0(void*, void*) {}
+BOOL __stdcall FakeOrigin(HWND, POINT* p) { *p = g_origin; return TRUE; }
+void __stdcall NoSection(void*) {}
+long __stdcall FakeLock(void*, RECT*, void*, DWORD, HANDLE) { return 0; }
+long __stdcall FakeUnlock(void*, RECT*) { return 0; }
+long __stdcall FakeBlt(void*, RECT* to, void*, RECT*, DWORD, void*) { g_shown.copied = *to; return 0; }
+long __stdcall FakeFlip(void*, void*, DWORD) { return 0; }
+void __fastcall FakeFill(void*, void*, const int* r, const void*) { g_shown.bars.push_back({r[0], r[1], r[0] + r[2], r[1] + r[3]}); }
+void __fastcall NoScreenImage(void*, void*, void*, int) {}
+
+Shown ShowPicture(int x, int y, bool barsOn = true, bool window = false) {
+    static void* surface[64]; static void* fill[64];
+    surface[0x14 / 4] = reinterpret_cast<void*>(&FakeBlt);
+    surface[0x2C / 4] = reinterpret_cast<void*>(&FakeFlip);
+    surface[0x64 / 4] = reinterpret_cast<void*>(&FakeLock);
+    surface[0x80 / 4] = reinterpret_cast<void*>(&FakeUnlock);
+    fill[0x94 / 4] = reinterpret_cast<void*>(&FakeFill);
+    static void* s = surface; static void* f = fill;
+    static uint8_t app[0x1000], dd[0x1000];
+    memset(app, 0, sizeof app); memset(dd, 0, sizeof dd);
+    At<uint8_t>(app, 0x369) = 1; At<void*>(app, 0x36C) = dd;
+    At<void*>(dd, 0x2C) = app; At<uint8_t>(dd, 0xCDC) = 1; At<uint8_t>(dd, 0x38) = 1;
+    At<uint8_t>(dd, 0x9C) = barsOn; At<uint8_t>(dd, 0xCE4) = window;
+    At<int>(dd, 0xA0) = 1920; At<int>(dd, 0xA4) = 1080;
+    At<int>(dd, 0xB0) = 240; At<int>(dd, 0xB8) = 1440; At<int>(dd, 0xBC) = 1080;
+    for (int o : {0x60, 0x64, 0x68}) At<void*>(dd, o) = &s;
+    At<void*>(dd, 0xCEC) = &f;
+    void* was = *reinterpret_cast<void**>(kAppPtr);
+    *reinterpret_cast<void**>(kAppPtr) = app;
+    g_shown = {}; g_origin = {x, y};
+    if (!window) Call<bool>(0x4DED10, dd, static_cast<void*>(nullptr));
+    else { POINT p{}; (**reinterpret_cast<BOOL(__stdcall***)(HWND, POINT*)>(kShowPlace + 2))(nullptr, &p); g_shown.copied.left = p.x; }
+    *reinterpret_cast<void**>(kAppPtr) = was;
+    return g_shown;
+}
+
+void TestShowPicture() {
+    // Not hooked by the mod: only what the test cannot have.
+    *reinterpret_cast<void**>(0x5D209C) = *reinterpret_cast<void**>(0x5D20A0) = reinterpret_cast<void*>(&NoSection);
+    *reinterpret_cast<void**>(kClientToScreen) = reinterpret_cast<void*>(&FakeOrigin);
+    *reinterpret_cast<void**>(0x5D22D4) = reinterpret_cast<void*>(&OffsetRect);
+    Redirect(0x4DCAD0, reinterpret_cast<void*>(&NoSection0));
+    Redirect(0x4DDA40, reinterpret_cast<void*>(&NoScreenImage));
+    const auto same = [](const RECT& a, RECT b) { return EqualRect(&a, &b) != 0; };
+    const RECT left = {0, 0, 240, 1080}, right = {1680, 0, 1920, 1080}, middle = {240, 0, 1680, 1080};
+
+    CHECK(SetShowPlace(false) && !SetShowPlace(false));     // the game alone
+    Shown v = ShowPicture(-32000, -32000);
+    CHECK(v.bars.size() == 1 && v.bars[0].left == -30320 && v.bars[0].right - v.bars[0].left == 0x7DF0);    // as in the crash of version 103
+    v = ShowPicture(0, 0);
+    CHECK(v.bars.size() == 2 && same(v.bars[0], left) && same(v.bars[1], right) && same(v.copied, middle));
+
+    CHECK(SetShowPlace(true));
+    for (const int x : {0, -32000, -30001, -1920, -241, 241, 1920, 32000}) {
+        v = ShowPicture(x, x);
+        CHECK(v.bars.size() == 2 && same(v.bars[0], left) && same(v.bars[1], right) && same(v.copied, middle));
+    }
+    v = ShowPicture(-32000, -32000, false);                 // no bars: nothing is written there, the copy just fails
+    CHECK(v.bars.empty() && v.copied.left == -31760);
+    CHECK(ShowPicture(300, 200, true, true).copied.left == 300);    // a window may be anywhere
+}
+
 void TestPegs() {
     World a(100, false), b(100, true);
     Load(a, 77);
@@ -249,7 +295,7 @@ void TestPegs() {
     const uint32_t orangeA = g_orangeRandom;
     const std::string first = a.Types();
     CHECK(std::count(first.begin(), first.end(), '3') == 1);
-    CHECK(std::count(first.begin(), first.end(), '4') == 2);
+    CHECK(std::count(first.begin(), first.end(), '4') == 1);
     CHECK(At<uint8_t>(a.B(), 0x120) == 0 && At<uint8_t>(a.B(), 0x11F) == 1);
     uint8_t rngBefore[kRngSize];
     memcpy(rngBefore, reinterpret_cast<void*>(kRng), kRngSize);
@@ -265,12 +311,13 @@ void TestPegs() {
     CHECK(turnsA == turnsB);                // same pegs although the addresses are reversed
     CHECK(turnsA[1] != turnsA[0]);
     for (const std::string& t : turnsA) CHECK(std::count(t.begin(), t.end(), '3') == 1);
-    // References: ours when made, the game's set, and for purple the game's own pointer.
-    for (int i = 0; i < 100; ++i) CHECK(At<LONG>(b.Peg(i), 4) == (b.Peg(i) == At<void*>(b.L(), 0x170) ? 3 : 2));
-    float g[2][2]; int n = 0;
-    for (int i = 0; i < 100; ++i) if (b.Type(i) == Green && n < 2) Position(b.Peg(i), g[n++]);
-    CHECK(n == 2 && g[0][1] < 370 && g[1][1] < 370);
-    CHECK(std::hypot(g[0][0] - g[1][0], g[0][1] - g[1][1]) >= 150);
+    // References: ours when made, and for purple the game's own pointer.
+    for (int i = 0; i < 100; ++i) CHECK(At<LONG>(b.Peg(i), 4) == (b.Peg(i) == At<void*>(b.L(), 0x170) ? 2 : 1));
+    for (int i = 0; i < 100; ++i) {
+        float at[2];
+        Position(b.Peg(i), at);
+        CHECK(b.Type(i) != Green || at[1] < 370);
+    }
 
     World c(100, false);
     Load(c, 78);
@@ -278,130 +325,39 @@ void TestPegs() {
     TakeLog();
 }
 
-void TestConvert() {
-    World a(100, false), b(100, true);
-    Load(a, 5);
-    CHECK(ConvertBlueToOrange(10, 123) == 10);
-    CHECK(a.SetsAgree() && At<int>(a.L(), 0x360) == 10);
-    BoardState s;
-    CHECK(ReadBoard(s) && s.pegs.size() == 100 && s.orangeLeft == 10 && s.ballsLeft == 10);
-    for (int i = 0; i < 100; ++i) if (a.Type(i) == Orange) CHECK(At<LONG>(a.Peg(i), 4) == 2);
-    CHECK(s.pegs[13].id == 13 && s.pegs[13].x == 110 && s.pegs[13].y == 190);
-    const std::string types = a.Types();
-    Load(b, 5);
-    CHECK(ConvertBlueToOrange(10, 123) == 10 && b.Types() == types && b.SetsAgree());
-
-    // Not while anything else is going on.
-    for (int offset : {0xF5, 0xF6, 0xEC, 0xED, 0xF0}) {
-        At<uint8_t>(b.L(), offset) = 1;
-        CHECK(!CanModifyBoard() && ConvertBlueToOrange(1, 1) == 0);
-        At<uint8_t>(b.L(), offset) = 0;
-    }
-    At<uint8_t>(b.B(), 0xC2) = 1;
-    CHECK(!CanModifyBoard());
-    At<uint8_t>(b.B(), 0xC2) = 0;
-    At<int>(b.L(), 4) = 2;
-    CHECK(!CanModifyBoard());
-    At<int>(b.L(), 4) = PreShot;
-    CHECK(CanModifyBoard());
-
-    // Cleared pegs are skipped, and count again once they are back.
-    int blue = -1;
-    for (int i = 0; i < 100; ++i) if (b.Type(i) == Blue) blue = i;
-    At<uint8_t>(b.infos[blue].data(), 0x14) = 1;
-    CHECK(ReadBoard(s) && s.pegs[blue].cleared);
-    CHECK(ConvertBlueToOrange(1000, 9) == 100 - 10 - 3 - 1 && b.Type(blue) == Blue);
-    At<uint8_t>(b.infos[blue].data(), 0x14) = 0;
-    CHECK(ReadBoard(s) && !s.pegs[blue].cleared);
-    CHECK(ConvertBlueToOrange(5, 9) == 1 && b.Type(blue) == Orange && b.SetsAgree());
-    CHECK(ConvertBlueToOrange(5, 9) == 0 && ConvertBlueToOrange(-1, 9) == 0);
-    TakeLog();
-}
-
-void TestShots() {
+void TestTurns() {
     World w(60, false);
     Load(w, 1);
-    ConvertBlueToOrange(5, 1);
     TakeLog();
-    std::vector<int> orange, blue;
-    int green = -1;
-    for (int i = 0; i < 60; ++i) {
-        if (w.Type(i) == Orange) orange.push_back(i);
-        if (w.Type(i) == Blue) blue.push_back(i);
-        if (w.Type(i) == Green) green = i;
-    }
-    // An ordinary shot; touching a peg twice counts once.
     Call<int>(kBeginShot, w.L(), 0);
-    Hit(w, orange[0]); Hit(w, orange[0]); Hit(w, blue[0]); Hit(w, green);
-    NextTurn(w, PostPostShot);
-    CHECK(TakeLog() == "bBF");
-    CHECK(g_last.pegsHit == 3 && g_last.orangeHit == 1 && g_last.greenHit);
-    CHECK(g_last.after.pegs.size() == 60 && g_last.after.pegs[blue[0]].cleared);
-    NextTurn(w, PostPostShot);              // a turn without a shot
-    CHECK(TakeLog().empty());
-
-    // Shot Extender: two balls, one shot.
-    Call<int>(kBeginShot, w.L(), 0);
-    Hit(w, blue[1]);
-    NextTurn(w, 7);
-    CHECK(TakeLog() == "bB");
-    Call<int>(kBeginShot, w.L(), 0);
-    Hit(w, blue[2]);
-    NextTurn(w, PostPostShot);
-    CHECK(TakeLog() == "bF" && g_last.pegsHit == 2 && !g_last.greenHit);
+    CHECK(TakeLog() == "Bb");               // told before the game sets the shot up
+    NextTurn(w);
+    CHECK(TakeLog() == "T");
 
     // Replays are silent.
     At<uint8_t>(w.L(), 0xF5) = 1;
     Call<int>(kBeginShot, w.L(), 0);
-    Hit(w, blue[3]);
-    Call(kStartFever, w.L());
     Call(kBeginTurn2, w.L());
-    CHECK(TakeLog() == "b");
-    At<uint8_t>(w.L(), 0xF5) = At<uint8_t>(w.L(), 0xF6) = 0;
-
-    // Total miss: no coin, whichever way the game asks.
-    Call<int>(kBeginShot, w.L(), 0);
-    CHECK(At<uint8_t>(w.L(), 0x19) == 0);   // left alone during the shot: the bucket reads it
-    Call(kUpdatePostShot, w.L());
-    CHECK(At<uint8_t>(w.L(), 0x19) == 1 && !Call<bool>(kCoinFlip, w.L()));
-    At<uint8_t>(w.L(), 0x19) = 0;
-    At<int>(w.L(), 0x12C) = 2;
-    Call(kUpdatePostShot, w.L());
-    CHECK(At<uint8_t>(w.L(), 0x19) == 0);
-    NextTurn(w, TotalMiss);
-    CHECK(TakeLog() == "bBppF" && g_last.pegsHit == 0);
-
-    // Win: reported when Fever starts, once, with the shot following later.
-    Call<int>(kBeginShot, w.L(), 0);
-    for (void*& key : std::vector<void*>{w.Peg(orange[0]), w.Peg(orange[1]), w.Peg(orange[2]), w.Peg(orange[3]), w.Peg(orange[4])})
-        Call<int>(kSetErase, w.logic.data() + 0x358, &key);
-    Call(kStartFever, w.L());
-    CHECK(TakeLog() == "bBW" && g_atClear.pegs.size() == 60 && g_atClear.orangeLeft == 0);
-    Call(kStartFever, w.L());
     Call(kDoLevelDone, w.L());
-    CHECK(TakeLog() == "F" && StateOf(w.L()) == LevelDone);
-    Call(kUpdateLevelDone, w.L());          // the end dialog is held
-    CHECK(TakeLog().empty());
+    CHECK(TakeLog() == "bd");
+    At<uint8_t>(w.L(), 0xF5) = 0;
 
-    // Out of balls; the next level can be won or lost again.
-    World v(60, false);
-    Load(v, 2);
-    ConvertBlueToOrange(5, 1);
-    Call<int>(kBeginShot, v.L(), 0);
-    Call(kDoLevelDone, v.L());
-    CHECK(TakeLog() == "SrLbBFX");
+    // The end: not the game's, which writes to the profile, and its dialog is held.
+    Call(kDoLevelDone, w.L());
+    CHECK(TakeLog() == "E" && StateOf(w.L()) == LevelDone);
+    Call(kUpdateLevelDone, w.L());
+    CHECK(TakeLog().empty());
 }
 
-void TestMatchRules() {
+void TestOurBoard() {
     World w(60, false);
     At<int>(w.player.data(), 0x40) = 7;
     Load(w, 3);
-    CHECK(At<int>(w.A(), 0x760) == kQuickPlay && At<int>(w.A(), 0x764) == 1 && At<int>(w.A(), 0x768) == 2);
-    LevelRef now;
-    CHECK(InLevel() && CurrentLevel(now) && now.stage == 1 && now.level == 2 && now.seed == 3);
+    CHECK(At<int>(w.A(), 0x760) == kDuel && At<int>(w.A(), 0x764) == 1 && At<int>(w.A(), 0x768) == 2 && InLevel());
     TakeLog();
     Call(kChooseCharacters, w.B(), 0);
-    CHECK(g_character == kMatchCharacter && At<int>(w.player.data(), 0x40) == 7);
+    CHECK(g_character == 3 && At<int>(w.player.data(), 0x40) == 7);
+    CHECK(!strcmp(&At<char>(w.L(), 0x190), "Ann") && !strcmp(&At<char>(w.L(), 0x1AC), "Ben"));
     CHECK(Call<int>(kProgress, w.A()) == 54 && !Call<bool>(kIsNewestLevel, w.A()));
     Call(kTutorial, w.L(), -1);
     Call(kCharacterPicker, w.L());
@@ -412,21 +368,11 @@ void TestMatchRules() {
     Call(kBoardButton, w.board.data() + 0x88, 0);           // the menu still works
     CHECK(TakeLog() == "0");
     for (char c : std::string("kathy ")) Call(kBoardChar, w.B(), static_cast<int>(c));
-    CHECK(TakeLog() == " ");                                // no cheat words; Space still pauses
+    CHECK(TakeLog().empty());                               // no cheat words, and no pause
 
-    SetInputLocked(true);
     At<uint8_t>(w.L(), 0xED) = 1;
     Call(kUpdateFiring, w.L());
-    CHECK(TakeLog().empty());
-    At<uint8_t>(w.L(), 0xEC) = 1;                           // clicked just before the lock
-    At<int>(w.L(), 0xF0) = 5;
-    Call(kUpdateFiring, w.L());
-    CHECK(At<uint8_t>(w.L(), 0xEC) == 0 && At<int>(w.L(), 0xF0) == 0);
-    TakeLog();
-    SetInputLocked(false);
-    At<uint8_t>(w.L(), 0xED) = 1;
-    Call(kUpdateFiring, w.L());
-    CHECK(TakeLog() == "f");
+    CHECK(TakeLog() == "if");                               // duel_game.cpp decides first
 
     Call(kLostFocus, w.A());
     Call(kGotFocus, w.A());
@@ -435,26 +381,28 @@ void TestMatchRules() {
     CHECK(TakeLog() == "g");
 
     Call(kBoardReset, w.B());               // restarted by the player
-    CHECK(TakeLog() == "rA" && At<uint8_t>(w.B(), 0x120) == 0);
-    Load(w, 4);
-    TakeLog();
+    CHECK(TakeLog() == "r" && At<uint8_t>(w.B(), 0x120) == 0 && At<uint8_t>(w.B(), 0x11F) == 1);
     At<void*>(w.A(), 0x7B8) = nullptr;      // left by the player
     Call(kUpdateFrames, w.A());
     Call(kUpdateFrames, w.A());
-    CHECK(TakeLog() == "A" && !InLevel());
+    CHECK(TakeLog() == "A" && !InLevel() && !DuelBoard());
 
     At<void*>(w.A(), 0x7CC) = &w;           // on the main menu
     Load(w, 5);
     TakeLog();
     LeaveLevel();
+    CHECK(!DuelBoard());
     Call(kUpdateFrames, w.A());
-    CHECK(TakeLog() == "M");                // our own doing is no abort
+    CHECK(TakeLog() == "M");                // our own doing is not told
     LeaveLevel();
     CHECK(TakeLog().empty());
 
     LevelRef bad;
     bad.stage = 11;
-    CHECK(!StartLevel(bad));
+    CHECK(!StartDuel(bad, TestRules()));
+    DuelRules nameless = TestRules();
+    nameless.names[1].clear();
+    CHECK(!StartDuel(LevelRef(), nameless));
     {   // the Replays tip is open: wait, and leave it alone
         std::vector<uint8_t> node(0x18);
         At<int>(node.data(), 0xC) = 0xE;
@@ -462,26 +410,23 @@ void TestMatchRules() {
         void* first = At<void*>(head, 0);
         At<void*>(head, 0) = node.data();
         At<int>(w.A(), 0x32C) = 1;
-        CHECK(!StartLevel(LevelRef()));
+        CHECK(!StartDuel(LevelRef(), TestRules()));
         CHECK(TakeLog().empty() && At<int>(w.A(), 0x32C) == 1);
         At<int>(w.A(), 0x32C) = 0;
         At<void*>(head, 0) = first;
     }
     At<void*>(w.A(), 0x7CC) = nullptr;
-    CHECK(!StartLevel(LevelRef()));         // still loading
+    CHECK(!StartDuel(LevelRef(), TestRules()));             // still loading
 }
 
-// Outside a match every hook passes straight through.
+// On any other board every hook passes straight through.
 void TestOrdinaryGame() {
-    SetMatchMode(false);
     World w(60, false);
     g_world = &w;
     const std::vector<uint8_t> before = w.logic;
     Call(kInitLevel, w.L(), 1, 0, 0);
     CHECK(TakeLog() == "oo");
-    CHECK(Call<int>(kProgress, w.A()) == 1 && Call<bool>(kIsNewestLevel, w.A()) && Call<bool>(kCoinFlip, w.L()));
-    Call(kUpdatePostShot, w.L());
-    CHECK(At<uint8_t>(w.L(), 0x19) == 0);
+    CHECK(Call<int>(kProgress, w.A()) == 1 && Call<bool>(kIsNewestLevel, w.A()));
     Call(kTutorial, w.L(), 0);
     Call(kCharacterPicker, w.L());
     Call(kLostFocus, w.A());
@@ -490,12 +435,10 @@ void TestOrdinaryGame() {
     Call(kBoardReset, w.B());
     Call(kDoLevelDone, w.L());
     Call(kUpdateLevelDone, w.L());
-    SetInputLocked(true);
     At<uint8_t>(w.L(), 0xED) = 1;
     Call(kUpdateFiring, w.L());
-    SetInputLocked(false);
     Call(kBoardChar, w.B(), static_cast<int>('k'));
-    CHECK(TakeLog() == "ptclg1rdWufk");      // W: no orange pegs in this fake level
+    CHECK(TakeLog() == "tclg1rdufk");
     CHECK(At<uint8_t>(w.B(), 0x120) == 1 && At<uint8_t>(w.B(), 0x11F) == 0);
     Call(kChooseCharacters, w.B(), 0);
     CHECK(g_character == 0 && At<int>(w.player.data(), 0x40) == 0);
@@ -522,6 +465,33 @@ void TestText() {
     CHECK(g_drawn == "exactly16chars!!");
     DrawText(graphics, 5, 6, "a longer text with | and \\ and \xC3\xA9", 0x80112233);
     CHECK(g_drawn == "a longer text with ! and / and ??");
+}
+
+void TestLevelNames() {
+    World w(1, false);
+    *reinterpret_cast<void**>(kAppPtr) = w.A();
+    std::vector<uint8_t> list(0x20), stage(0x70), info(0x50);
+    std::vector<void*> stages(kStages, stage.data()), levels(kStageLevels, info.data());
+    CHECK(HasPlayer()); At<void*>(w.A(), 0x878) = nullptr; CHECK(!HasPlayer());
+    CHECK(LevelName(2, 3).empty());                 // no list yet
+    At<void*>(w.A(), 0x858) = list.data();
+    CHECK(LevelName(2, 3).empty());
+    At<void**>(list.data(), 0x10) = stages.data(); At<void**>(list.data(), 0x14) = stages.data() + kStages;
+    At<void**>(stage.data(), 0x5C) = levels.data(); At<void**>(stage.data(), 0x60) = levels.data() + kStageLevels;
+    CHECK(LevelName(2, 3).empty());                 // not a level
+    At<uint32_t>(info.data(), 0) = kLevelInfoVtable; At<int>(info.data(), 0xC) = 3; At<int>(info.data(), 0x10) = 2;
+    memcpy(&At<char>(info.data(), 0x34), "Short name", 10);
+    At<uint32_t>(info.data(), 0x44) = 10; At<uint32_t>(info.data(), 0x48) = 15;
+    CHECK(LevelName(2, 3) == "Short name");
+    CHECK(LevelName(2, 4).empty() && LevelName(3, 3).empty());      // the level says it is another one
+    CHECK(LevelName(-1, 0).empty() && LevelName(11, 0).empty() && LevelName(0, 5).empty() && LevelName(0, -1).empty());
+    At<const char*>(info.data(), 0x34) = "A name longer than sixteen";
+    At<uint32_t>(info.data(), 0x44) = 26; At<uint32_t>(info.data(), 0x48) = 31;
+    CHECK(LevelName(2, 3) == "A name longer than sixteen");
+    At<uint32_t>(info.data(), 0x44) = 32; CHECK(LevelName(2, 3).empty());   // not a string
+    At<uint32_t>(info.data(), 0x44) = 4000; At<uint32_t>(info.data(), 0x48) = 5000; CHECK(LevelName(2, 3).empty());
+    At<uint32_t>(info.data(), 0x44) = 26; At<uint32_t>(info.data(), 0x48) = 31;
+    At<void**>(list.data(), 0x14) = stages.data() + 3; CHECK(LevelName(2, 3).empty());      // another number of stages
 }
 
 int __fastcall FontCharWidth(void*, void*, int c, int) { return (c & 255) == 'i' ? 4 : 10; }
@@ -656,11 +626,11 @@ int g_duelDraws = 0, g_clickedId = -1;
 void* g_clickedOn = nullptr;
 void __fastcall OwnDraw(void*, void*, void* g) { ++g_duelDraws; At<int>(g, 0x30) = 7; }
 void __fastcall OwnDepress(void* listener, void*, int id) { g_clickedOn = listener; g_clickedId = id; }
-struct Letter { std::string text; int x, y, r, g, b, a, clipTop, clipBottom; };
+struct Letter { std::string text; int x, y, r, g, b, a, clipTop, clipBottom; float scaleY, originY; };
 std::vector<Letter> g_letters;
 void __fastcall LetterDraw(void*, void*, void* g, int x, int y, const GString* s, const int* c, void*) {
     const GRect clip = At<GRect>(g, 0x20);
-    g_letters.push_back({std::string(s->capacity >= 16 ? s->outside : s->inside, s->size), x, y, c[0], c[1], c[2], c[3], clip.y, clip.y + clip.h});
+    g_letters.push_back({std::string(s->capacity >= 16 ? s->outside : s->inside, s->size), x, y, c[0], c[1], c[2], c[3], clip.y, clip.y + clip.h, At<float>(g, 0x14), At<float>(g, 0x1C)});
 }
 
 std::string g_installError;
@@ -725,6 +695,9 @@ void TestMenuButton() {
         Call(kMenuDepress, on, id);
         return g_clickedId == id && g_clickedOn == on;      // did it reach Peggle?
     };
+    At<float>(g, 0xC) = 314;
+    At<float>(g, 0x10) = At<float>(g, 0x14) = 1;
+    At<float>(g, 0x1C) = 100;
     At<GRect>(g, 0x20) = {10, 20, 700, 500};
     At<int>(g, 0x30) = 1; At<int>(g, 0x3C) = 4;
     std::vector<uint8_t> asFound;
@@ -762,6 +735,16 @@ void TestMenuButton() {
     *reinterpret_cast<void**>(kMenuPanel) = panel.data();
     CHECK(press(listener, 2) && !TakeMenuClick());
 
+    // An overlay before the first visible frame cannot enable multiplayer.
+    // OwnDraw changes the pen, so check restoration even when no label was drawn.
+    const auto wasCovered = widescreen::g_menuCovered;
+    widescreen::g_menuCovered = [] { return true; };
+    draw(duel);
+    CHECK(g_duelDraws == 1 && g_art.empty() && g_letters.empty() && !g_duelRenamed);
+    CHECK(!memcmp(g, asFound.data(), sizeof g) && !CanOpenDuel());
+    CHECK(press(listener, 2) && !TakeMenuClick());
+    widescreen::g_menuCovered = [] { return false; };
+
     // The normal look: the game draws nothing but the panel, whose word is covered and written.
     const auto word = [&] {
         std::string s;
@@ -782,11 +765,23 @@ void TestMenuButton() {
         right = std::max(right, c.to.x + c.to.w);
     }
     CHECK(right == 152);
-    for (const Letter& l : g_letters) CHECK(l.x >= 14 && l.x <= 162 && l.y >= 76 && l.y <= 84);
+    for (const Letter& l : g_letters) {
+        CHECK(l.x >= 14 && l.x <= 165 && l.y >= 68 && l.y <= 82);
+        CHECK(std::abs(l.scaleY * 19 - 29) < 0.001f && l.originY == 314 + l.y - 31);
+    }
+    CHECK(g_letters[11 * (24 + 8)].clipTop == 314 + 44 && g_letters.back().clipBottom == 314 + 73);
     const Letter& last = g_letters.back();                          // clipped into the button's own clip
     CHECK(last.clipTop >= 20 && last.clipBottom <= 520 && last.clipBottom > last.clipTop);
     const size_t calls = g_letters.size();
-    CHECK(calls == 11u * (8 + 8 + 6));
+    CHECK(calls == 11u * (24 + 8 + 19));
+
+    // Covering an already visible label keeps its click state. The first
+    // frame after leaving, even during a hover fade, must draw it again.
+    widescreen::g_menuCovered = [] { return true; };
+    draw(duel);
+    CHECK(g_duelDraws == 1 && g_art.empty() && g_letters.empty() && g_duelRenamed);
+    CHECK(!memcmp(g, asFound.data(), sizeof g) && CanOpenDuel());
+    widescreen::g_menuCovered = wasCovered;
 
     // Lighting up: the panel, then the button's picture as strong as the game draws it. Then hover, then pressed.
     At<double>(duel, 0x108) = 0.5; draw(duel);
@@ -837,6 +832,18 @@ void TestMenuButton() {
 
     *reinterpret_cast<void**>(kAppPtr) = nullptr;                  // still loading
     CHECK(press(listener, 2) && !CanOpenDuel());
+    *reinterpret_cast<void**>(kAppPtr) = app;
+    CHECK(!press(listener, 2));                                   // a click pending when the mod stops
+    UninstallMenuButton();
+    UninstallMenuButton();
+    CHECK(!CanOpenDuel() && !TakeMenuClick());
+    for (const Hook& h : g_menuHooks) CHECK(!h.enabled);
+    // Pass through even if a later hook still calls both our functions.
+    g_art.clear(); g_letters.clear(); g_duelDraws = 0;
+    hDrawButton(duel, nullptr, g);
+    CHECK(g_duelDraws == 1 && g_art.empty() && g_letters.empty() && !g_duelRenamed);
+    hMenuDepress(listener, nullptr, 2);
+    CHECK(g_clickedId == 2 && g_clickedOn == listener && !TakeMenuClick());
     *reinterpret_cast<void**>(kAppPtr) = before;
     *reinterpret_cast<void**>(kDuelPicture) = oldPicture;
     *reinterpret_cast<void**>(kDuelFont) = oldFont;
@@ -910,12 +917,13 @@ int main(int argc, char** argv) {
     g_pegVtable[0x74 / 4] = reinterpret_cast<void*>(&PegGetPos);
     UseStubs();
 
+    TestShowPicture();
     TestPegs();
-    TestConvert();
-    TestShots();
-    TestMatchRules();
+    TestTurns();
+    TestOurBoard();
     TestOrdinaryGame();
     TestText();
+    TestLevelNames();
     TestFonts();
     TestArt();
     TestMouseAndSound();

@@ -4,30 +4,14 @@
 //   ...body      (little-endian, layout below)
 // Decode treats the input as hostile. Encode clamps values so that whatever it
 // produces is always accepted by Decode.
-#include "pvp.h"
-
-#include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <limits>
+#include "duel.h"
 
 namespace pvp {
 namespace {
 
 constexpr size_t kMaxName = 24;
-constexpr size_t kMaxPegs = 2048;
-constexpr size_t kPegBytes = 2 + 1 + 1 + 4 + 4;
-constexpr size_t kBoardHeader = 4 + 4 + 4 + 2;
 constexpr size_t kMaxFrame = 32 * 1024;   // type + body
-constexpr float kMaxCoord = 100000.0f;
-constexpr int kMaxCount = 65535;          // orange / balls
-constexpr int kMaxStage = 9999;           // stage / level
-constexpr uint32_t kMaxTally = 100000;    // shots / free balls in one level
-constexpr uint32_t kMaxFlightMs = 60 * 60 * 1000;
-constexpr float kFlightMargin = 50;       // how far outside the board a ball may be
-constexpr float kFlightUnits = 16;        // steps per board unit
-
-static_assert(1 + kBoardHeader + kMaxPegs * kPegBytes <= kMaxFrame, "a full board must fit in one frame");
+constexpr size_t kMaxDuelFrame = duel::kMaxState + 1024;    // no Duel packet has more than one State
 
 class Writer {
 public:
@@ -35,7 +19,6 @@ public:
     void U8(uint8_t v) { b_.push_back(v); }
     void U16(uint16_t v) { U8(uint8_t(v)); U8(uint8_t(v >> 8)); }
     void U32(uint32_t v) { U16(uint16_t(v)); U16(uint16_t(v >> 16)); }
-    void F32(float v) { uint32_t u; std::memcpy(&u, &v, 4); U32(u); }
 private:
     std::vector<uint8_t>& b_;
 };
@@ -54,24 +37,11 @@ public:
         v = uint16_t(a | (b << 8));
         return true;
     }
-    bool U32(uint32_t& v) {
-        uint16_t a, b;
-        if (!U16(a) || !U16(b)) return false;
-        v = uint32_t(a) | (uint32_t(b) << 16);
+    bool Rest(std::vector<uint8_t>& v) {    // at least one byte
+        if (left_ == 0) return false;
+        v.assign(p_, p_ + left_);
+        left_ = 0;
         return true;
-    }
-    // Non-negative integer no larger than max.
-    bool Int(int& v, int max) {
-        uint32_t u;
-        if (!U32(u) || u > uint32_t(max)) return false;
-        v = int(u);
-        return true;
-    }
-    bool Coord(float& v) {
-        uint32_t u;
-        if (!U32(u)) return false;
-        std::memcpy(&v, &u, 4);
-        return std::isfinite(v) && std::fabs(v) <= kMaxCoord;
     }
     size_t Left() const { return left_; }
 private:
@@ -93,110 +63,6 @@ std::string CleanName(const std::string& in) {
     return s;
 }
 
-uint32_t Clamp(int v, int max) { return uint32_t(std::clamp(v, 0, max)); }
-
-float CleanCoord(float v) {
-    return std::isfinite(v) ? std::clamp(v, -kMaxCoord, kMaxCoord) : 0.0f;
-}
-
-void WriteBoard(Writer& w, const BoardState& b) {
-    w.U32(Clamp(b.orangeLeft, kMaxCount));
-    w.U32(Clamp(b.ballsLeft, kMaxCount));
-    w.U32(Clamp(b.score, std::numeric_limits<int>::max()));
-    const size_t n = std::min(b.pegs.size(), kMaxPegs);
-    w.U16(uint16_t(n));
-    for (size_t i = 0; i < n; ++i) {
-        const Peg& p = b.pegs[i];
-        w.U16(p.id);
-        w.U8(uint8_t(p.type) <= uint8_t(PegType::Green) ? uint8_t(p.type) : 0);
-        w.U8(p.cleared ? 1 : 0);
-        w.F32(CleanCoord(p.x));
-        w.F32(CleanCoord(p.y));
-    }
-}
-
-bool ReadBoard(Reader& r, BoardState& b) {
-    uint16_t n;
-    if (!r.Int(b.orangeLeft, kMaxCount) || !r.Int(b.ballsLeft, kMaxCount) ||
-        !r.Int(b.score, std::numeric_limits<int>::max()) || !r.U16(n))
-        return false;
-    // Check the size before allocating anything.
-    if (n > kMaxPegs || r.Left() != n * kPegBytes) return false;
-    b.pegs.resize(n);
-    for (Peg& p : b.pegs) {
-        uint8_t type, cleared;
-        if (!r.U16(p.id) || !r.U8(type) || !r.U8(cleared) || !r.Coord(p.x) || !r.Coord(p.y)) return false;
-        if (type > uint8_t(PegType::Green) || cleared > 1) return false;
-        p.type = PegType(type);
-        p.cleared = cleared != 0;
-    }
-    return true;
-}
-
-bool ReadRules(Reader& r, Rules& rules) {
-    uint8_t mode, attacks;
-    if (!r.U8(mode) || !r.U8(attacks) || !r.U8(rules.bestOf) || !r.U8(rules.balls)) return false;
-    if (mode > uint8_t(Mode::Coop) || attacks > 1) return false;
-    if (rules.bestOf != 1) return false;                    // longer matches do not exist yet
-    if (rules.balls < 1 || rules.balls > kMaxBalls) return false;
-    rules.mode = Mode(mode);
-    rules.attacks = attacks != 0;
-    return true;
-}
-
-bool ReadTally(Reader& r, Tally& t) {
-    return r.U32(t.shots) && r.U32(t.done) && r.U32(t.free) && r.U32(t.seen) &&
-           t.shots <= kMaxTally && t.done <= t.shots && t.free <= kMaxTally && t.seen <= kMaxTally;
-}
-
-bool InFlightArea(float x, float y) {     // also false for NaN
-    return x >= -kFlightMargin && x <= kBoardWidth + kFlightMargin &&
-           y >= -kFlightMargin && y <= kBoardHeight + kFlightMargin;
-}
-
-// Leaves out what the other side would refuse.
-void WriteFlight(Writer& w, const Flight& f) {
-    std::vector<const FlightStep*> steps;
-    for (const FlightStep& s : f.steps)
-        if (s.ms <= kMaxFlightMs && (steps.empty() || s.ms > steps.back()->ms)) steps.push_back(&s);
-    if (steps.size() > kMaxFlightSteps) steps.erase(steps.begin(), steps.end() - kMaxFlightSteps);
-    w.U32(std::min(f.shot, kMaxTally));
-    w.U8(uint8_t(steps.size()));
-    for (const FlightStep* s : steps) {
-        std::vector<BallAt> balls;
-        for (const BallAt& b : s->balls)
-            if (balls.size() < kMaxFlying && InFlightArea(b.x, b.y)) balls.push_back(b);
-        w.U32(s->ms);
-        w.U8(uint8_t(balls.size()));
-        for (const BallAt& b : balls) {
-            w.U16(b.id);
-            w.U16(uint16_t(int16_t(std::lround(b.x * kFlightUnits))));
-            w.U16(uint16_t(int16_t(std::lround(b.y * kFlightUnits))));
-        }
-    }
-}
-
-bool ReadFlight(Reader& r, Flight& f) {
-    uint8_t steps;
-    if (!r.U32(f.shot) || f.shot > kMaxTally || !r.U8(steps) || steps > kMaxFlightSteps) return false;
-    f.steps.resize(steps);
-    for (size_t i = 0; i < f.steps.size(); ++i) {
-        FlightStep& s = f.steps[i];
-        uint8_t balls;
-        if (!r.U32(s.ms) || s.ms > kMaxFlightMs || (i && s.ms <= f.steps[i - 1].ms)) return false;
-        if (!r.U8(balls) || balls > kMaxFlying) return false;
-        s.balls.resize(balls);
-        for (BallAt& b : s.balls) {
-            uint16_t x, y;
-            if (!r.U16(b.id) || !r.U16(x) || !r.U16(y)) return false;
-            b.x = float(int16_t(x)) / kFlightUnits;
-            b.y = float(int16_t(y)) / kFlightUnits;
-            if (!InFlightArea(b.x, b.y)) return false;
-        }
-    }
-    return true;
-}
-
 bool ReadBody(Reader& r, Message& m) {
     switch (m.type) {
     case MsgType::Hello: {
@@ -209,25 +75,12 @@ bool ReadBody(Reader& r, Message& m) {
         }
         return true;
     }
-    case MsgType::Start:
-        return r.Int(m.level.stage, kMaxStage) && r.Int(m.level.level, kMaxStage) && r.U32(m.level.seed) &&
-               ReadRules(r, m.rules);
-    case MsgType::Board:
-        return ReadBoard(r, m.board);
-    case MsgType::Attack:
-        return r.U16(m.count) && r.U32(m.seq);
-    case MsgType::Tally:
-        return ReadTally(r, m.tally);
-    case MsgType::Flight:
-        return ReadFlight(r, m.flight);
-    case MsgType::Ready:
-    case MsgType::Finished:
-    case MsgType::OutOfBalls:
-    case MsgType::Rematch:
+    case MsgType::Duel:                     // duel::Decode checks what is inside
+    case MsgType::Pool:                     // and pool::Session::Receive
+        return r.Rest(m.data);
     case MsgType::Bye:
     case MsgType::Ping:
     case MsgType::Pong:
-    case MsgType::Forfeit:
         return true;
     }
     return false;
@@ -237,6 +90,8 @@ bool ReadBody(Reader& r, Message& m) {
 
 std::vector<uint8_t> Encode(const Message& m) {
     std::vector<uint8_t> out;
+    if (m.type == MsgType::Duel && (m.data.empty() || m.data.size() >= kMaxDuelFrame)) return out;  // nothing to send
+    if (m.type == MsgType::Pool && (m.data.empty() || m.data.size() >= kMaxFrame)) return out;
     Writer w(out);
     w.U32(0); // length, filled in below
     w.U8(uint8_t(m.type));
@@ -248,32 +103,9 @@ std::vector<uint8_t> Encode(const Message& m) {
         out.insert(out.end(), name.begin(), name.end());
         break;
     }
-    case MsgType::Start:
-        w.U32(Clamp(m.level.stage, kMaxStage));
-        w.U32(Clamp(m.level.level, kMaxStage));
-        w.U32(m.level.seed);
-        w.U8(m.rules.mode == Mode::Coop ? 1 : 0);
-        w.U8(m.rules.attacks ? 1 : 0);
-        w.U8(1);                            // best of
-        w.U8(std::clamp<uint8_t>(m.rules.balls, 1, kMaxBalls));
-        break;
-    case MsgType::Board:
-        WriteBoard(w, m.board);
-        break;
-    case MsgType::Attack:
-        w.U16(m.count);
-        w.U32(m.seq);
-        break;
-    case MsgType::Tally: {
-        const uint32_t shots = std::min(m.tally.shots, kMaxTally);
-        w.U32(shots);
-        w.U32(std::min(m.tally.done, shots));
-        w.U32(std::min(m.tally.free, kMaxTally));
-        w.U32(std::min(m.tally.seen, kMaxTally));
-        break;
-    }
-    case MsgType::Flight:
-        WriteFlight(w, m.flight);
+    case MsgType::Duel:
+    case MsgType::Pool:
+        out.insert(out.end(), m.data.begin(), m.data.end());
         break;
     default:
         break;
@@ -286,9 +118,10 @@ std::vector<uint8_t> Encode(const Message& m) {
 DecodeResult Decode(std::vector<uint8_t>& buf, Message& out) {
     if (buf.size() < 4) return DecodeResult::NeedMore;
     const uint32_t len = uint32_t(buf[0]) | uint32_t(buf[1]) << 8 | uint32_t(buf[2]) << 16 | uint32_t(buf[3]) << 24;
-    if (len < 1 || len > kMaxFrame) return DecodeResult::Bad;
+    if (len < 1 || len > kMaxDuelFrame) return DecodeResult::Bad;
     if (buf.size() < 5) return DecodeResult::NeedMore;
-    if (buf[4] < uint8_t(MsgType::Hello) || buf[4] > uint8_t(MsgType::Flight)) return DecodeResult::Bad;
+    if (buf[4] < uint8_t(MsgType::Hello) || buf[4] > uint8_t(MsgType::Pool)) return DecodeResult::Bad;
+    if (len > kMaxFrame && buf[4] != uint8_t(MsgType::Duel)) return DecodeResult::Bad;
     if (buf.size() - 4 < len) return DecodeResult::NeedMore;
 
     Message m;

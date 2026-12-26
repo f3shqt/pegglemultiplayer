@@ -1,5 +1,8 @@
 # Feature ideas for the Peggle multiplayer mod
 
+> Written while the mod was a race ("1v1") and co-op, with both players on boards of their own. Those are gone; the mod
+> is Peggle's own Duel and 8-ball pool now. Kept for the ideas only: what this says about the code is out of date.
+
 Leaves out game modes and the map builder, which others are covering. Based on reading the source as it was around
 17:55 on 25 December; other agents were still editing it, so check a finding before acting on it. Nothing here was run.
 
@@ -31,8 +34,7 @@ Ordered by how badly it would spoil the first evening. "Seen" means I found it i
 
 **What to put in the zip**
 
-- Leave out `PeggleDisplay.dll` for now. The launcher loads it whenever it is in the folder, and it hasn't been tried in the
-  real game. Also leave out the practice bot and any log.
+- Leave out the practice bot and any log.
 - Build the zip and the host's copy together. The network version recently went from 2 to 3, so an older copy will be refused.
 - Windows may warn about an unsigned program. Say so honestly in the instructions. Never tell the friend to turn off antivirus.
 
@@ -172,8 +174,8 @@ install it. Sources: [TCP endpoints and cards](https://ngrok.com/blog/tcp-endpoi
 **13. Opponent's board in the side bars** - M, Ready on paper
 - *Player sees:* in the borderless view, a large board, balls and orange count beside the game, instead of the small board on top of it.
 - *Why:* by the design notes' own count, both small-board spots cover pegs in 16 of the 55 levels, so it hides there.
-- *Risk:* depends on the display mod, which is untested in the real game, and does nothing on 4:3 screens. The panel is a picture meant for
-  occasional updates, so keep a fast-moving ball off it at first. Do it after the display mod has been proven.
+- *Risk:* depends on Borderless, which is untested in the real game, and does nothing on 4:3 screens. The panel is a picture meant for
+  occasional updates, so keep a fast-moving ball off it at first. Do it after Borderless has been proven.
 
 **14. Quick emotes** - S, Small addition
 - *Player sees:* keys 1 to 6 show a bubble at your badge on both screens with a matching sound: "Nice!", "Lucky!", "Oops", "Hurry up!", "So close!",
@@ -276,7 +278,7 @@ install it. Sources: [TCP endpoints and cards](https://ngrok.com/blog/tcp-endpoi
 | **Automatic updates** | Downloading and running new program files is the riskiest thing the mod could do, and would alarm antivirus further. A clear "send them your zip" is enough. |
 | **Our own server for short codes or matchmaking** | Best joining experience, but someone has to run, pay for and secure it forever. Not for two people. |
 | **Steam invites and Steam's network** | Would solve hosting elegantly, but needs research into using Steam's tools inside someone else's game, and may conflict with Steam's terms. Look only if tunnels keep failing. |
-| **Opening the router automatically** | Exposes the host's PC to the internet, and many routers and providers block it anyway. |
+| **Opening the router automatically** | Was built, never used over the internet, and taken out again for the lobby server. Exposes the host's PC to the internet, and many routers and providers block it anyway. |
 | **Online leaderboards** | Needs a server, and scores can be faked. |
 | **Recorded announcer voice** | Gets old within an evening and makes the zip larger. Use the game's sounds. |
 

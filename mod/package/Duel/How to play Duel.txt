@@ -1,0 +1,182 @@
+MULTIPLAYER - version 108
+
+Play Duel or 8-ball pool with a friend, each on your own PC. Each of you needs
+Windows 10 or 11, your own Steam copy of Peggle Deluxe, and this mod. You both need version 108: it can't play with older ones.
+
+START (both players, every time you want to play)
+1. If you have an older folder of this mod: close Peggle first. You can keep
+   the old folder or delete it, but don't mix its files with the new ones.
+2. If you got a zip: right-click it, choose Extract All, and open the new
+   folder. Keep its files together, and never start anything from inside the
+   zip.
+3. If you have never played Peggle on this PC: start it once from Steam, type
+   a player name, and close it again.
+4. Double-click PeggleLauncher. A black window opens and Steam starts Peggle.
+   - A blue box "Windows protected your PC" may come first. Windows shows it
+     for programs it doesn't know, and this launcher isn't signed. Whether
+     you start it is your decision: only do so if the zip came straight from
+     your friend and you trust it. If you are not sure, don't, and ask them.
+   - Never switch your antivirus off for this, and make no exception for it.
+     If it stops or removes a file, leave it so and tell your friend what it
+     said.
+5. Click through Peggle's loading screen to the main menu. The black window
+   says "The multiplayer mod is loaded" and closes by itself. If it says
+   something else, see IF IT DOESN'T WORK.
+6. In Peggle's main menu click "Multiplayer", or press F8 (on a laptop maybe
+   Fn+F8). The bottom of the menu says "Version 108". Type a name.
+
+PLAY ALONE: THE BOT
+In the Multiplayer menu click "Play the bot", choose Easy, Normal or Hard and
+click Start. Then choose "Duel" or "8-ball pool" and click "Ready to play". It
+needs no friend, no code and no internet. The mod remembers how strong you
+want it. "Leave" ends it.
+
+PLAY TOGETHER: A LOBBY (the easiest way)
+Nobody needs ngrok, nothing is opened on a router, and neither of you sees the
+other's IP address. Both of you need the same lobby server. If the file
+lobby-server.txt in this folder names one, there is nothing to type. If not,
+type its address into "Server". No lobby server? See the ways further down.
+1. One of you clicks "Create lobby". Type a lobby name and a password with at
+   least 6 characters ("New" makes one that nobody can guess) and click
+   "Create lobby" again.
+   - "Show in the list": everybody who uses this server sees the lobby's name,
+     the game, and whether it needs a password. Never who you are.
+   - "Password: off": anyone can join, also strangers. "Kick" in the lobby
+     removes a player and does not let them back in.
+2. The other one clicks "Join lobby", clicks the lobby in the list, types the
+   password and clicks "Join lobby" again. If it is hidden, type its name.
+   Spaces count in the password, capital letters don't.
+3. Once your friend has joined, the host chooses "Duel" or "8-ball pool".
+   For a Duel you each choose a character, and the host chooses
+   the level. Start with level 1-1.
+4. Both click "Ready to play".
+Your PC never writes the password or the lobby's name down. With a password the
+game is encrypted, and the server can read neither. Without one it is encrypted
+too, but whoever runs the server could get in between.
+
+WITHOUT A LOBBY SERVER: HOST WITH NGROK (the program ngrok, your own account)
+With ngrok your friend never sees your own IP address.
+1. Open a command window, type   ngrok tcp 27500   and press Enter. Leave that
+   window open for as long as you play.
+2. In Peggle's menu leave "Use ngrok" on and click Host. Windows then
+   has no reason to ask about the firewall.
+3. Send your friend two things:
+   - the address from the "Forwarding" line of the ngrok window. It looks like
+     tcp://0.tcp.eu.ngrok.io:12345 and is a new one every time.
+   - the 5-character code that Peggle shows. "Copy" copies it.
+4. When your friend has joined, choose "Duel" or "8-ball pool".
+   For a Duel also choose your character and the level. Start with level 1-1.
+5. Click "Ready to play". The game starts when both have clicked it.
+6. When you have finished, close the ngrok window.
+
+THE FRIEND WHO JOINS WITHOUT A LOBBY (needs no ngrok and no account)
+1. Copy the address your friend sent. In the menu click the box under
+   "Friend's address" and press Ctrl+V. You can paste the whole line: tcp://
+   and spaces do no harm. The numbers after the last colon must be there.
+2. Click "Code" and type the code. Click Join.
+3. For a Duel choose your character. Click "Ready to play".
+
+PLAYING A DUEL
+6 balls each, unless the host changes it. In your friend's turn you see their
+cannon and their shot, and your clicks do nothing. A ball that hits a peg and
+falls into the bucket comes back, and you shoot again. F8 opens the menu, also
+to leave.
+
+RULES FOR A DUEL
+The host can open "Duel rules" in the lobby: another go by the bucket, balls,
+green pegs, a time limit for each shot, the bucket's speed, best of 3 or 5,
+random levels, a head start and more. Your friend sees every change at once,
+and you both have to click "Ready to play" again. "Normal rules" resets them.
+They don't change 8-ball pool.
+
+CHAOS MODE
+Off, a Duel is the normal 1v1. The host can switch "Chaos Mode" on in the
+lobby. Then Peggle's Lucky Spin wheel turns before every game and picks one of
+21 effects, such as Lights Out, Bumper Cars or Twin Cannons. It counts for
+both of you until that board is over, and the next game brings another one.
+"Setup" beside the switch has more:
+- The wheel spins: every game, every round (after both have had a turn), every
+  turn, every 2nd ball or every ball.
+- Wheels at once: 1, 2, 4 or 8. Each brings an effect, all on together. 8 is
+  not meant to be fair.
+- Stack effects: new effects join the old ones until the game is over. Off,
+  they take their place.
+Hitting a green peg also gives your friend a surprise on their next turn:
+- Butterfingers: their cannon sways while they aim.
+- Bodyguard: a bumper circles the purple peg.
+It works with the bot, too, and with all the other Duel rules.
+
+PLAYING 8-BALL POOL
+Aim with the mouse. Tap Left or Right or turn the wheel to aim more finely.
+Hold the left button, pull back for power, let go to shoot. A right click
+cancels. The first ball you pot after the break gives you orange or blue. Pot
+all of your color, then the 8-ball. After a foul the other player may put the
+cue ball anywhere. 30 seconds for each shot, also while Peggle is minimized.
+The host can change the table with T. Esc leaves. "Play again" starts the next
+game when both click it.
+
+NEW SWITCHES IN PEGGLE'S OPTIONS
+Open Peggle's Options in the main menu or during a level. Hold the mouse over
+a switch to read what it does. Your friend needs nothing for them, and shots
+stay the same.
+- Borderless: Fullscreen is a window that fills the screen, so Alt+Tab is quick.
+  On at first. Off, Fullscreen is Peggle's original one. F11 and Alt+Enter turn
+  Fullscreen on and off.
+- Sharp Pictures: Peggle draws in the size of your screen. If there is a folder
+  "sharp" with larger pictures beside the launcher, it uses those. On at first.
+  F9 does the same, also during a shot.
+- Uncap Framerate: matches your monitor's refresh rate, in Peggle's levels and
+  in 8-ball pool. On at first. In full screen the picture may tear. Ctrl+F8 does the same.
+- Turn Signal: Peggle's taskbar button flashes and Windows plays a quiet sound
+  when it is your turn while Peggle is minimized or behind another window, and
+  when your friend has joined or wants another game.
+- Widescreen: a wider picture instead of black bars, up to 16:9. The board
+  stays the same size, and the sides show a blurred picture of the level. A
+  folder "wide" beside the launcher can bring wide paintings instead.
+- Classic Frame: Widescreen with a starry sky around Peggle's normal picture.
+  The balls and the Fevermeter stay beside the board. It needs no extra
+  files.
+If Peggle doesn't get to its menu with Borderless, Sharp Pictures or
+Widescreen, the next start is without them. If the switches are not in
+Peggle's Options, they are in the mod's menu under "Settings".
+
+IF IT DOESN'T WORK
+- The black window says why, in plain words. Do what it says. Then it waits
+  for Enter, so there is time to read.
+- "from ANOTHER folder": an older mod is still in Peggle. Close Peggle and
+  start PeggleLauncher again.
+- "Peggle is running, but its window did not appear", or Peggle will not
+  start at all: restart the PC and try again.
+- The menu does not open: click into Peggle first, then press F8 or click
+  "Multiplayer" in the main menu. If neither works, the mod is not in: close
+  Peggle and start PeggleLauncher again.
+- Joining fails ("No answer", "Couldn't find that address", "No match is being
+  hosted"): the host looks whether the ngrok window is still open and Host was
+  clicked, and sends the address it shows NOW.
+- "There is no lobby with that name": it has to be created first, on the same
+  server. After ten wrong passwords a lobby closes; create a new one.
+- "The lobby server doesn't answer" or "isn't running": whoever runs the server
+  looks whether it is on. If you typed the address, check it.
+- "The lobby server is too old for this mod": whoever runs it has to update it.
+- "That join code isn't right": ask for the code again.
+- "older multiplayer mod" or "same version": one of you has an older zip.
+  Use the same zip on both PCs.
+- The picture looks wrong: in Peggle's Options switch full screen and 3D
+  acceleration on. So far the mod was only tried like that.
+- Anything else, or Peggle closes: send your friend the files PeggleLauncher.log
+  and PegglePvP.log (and PegglePvP.old.log, if there) from the mod's folder,
+  and say what you did last. They hold what the black window said, your
+  Windows version and screen size, and what the mod did. No names, no
+  folders, no addresses, no codes.
+
+GOOD TO KNOW
+- With a folder called "trace" beside the launcher, the mod writes down every
+  shot as numbers, so that you can check that both PCs showed the same. Delete
+  the folder if you don't want that, or make an empty one if you do.
+- Chaos Mode is new.
+- Peggle's loading screen is shorter with the mod.
+- Without a lobby the messages between the two games are not encrypted, with or
+  without ngrok. Whoever carries them, such as a provider or ngrok, could read
+  or change them. So put nothing private into the Name box.
+- No Peggle files are changed. The mod is gone when Peggle closes. To remove
+  it for good, close Peggle and delete the folder and the zip.

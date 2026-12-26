@@ -22,6 +22,7 @@
 
 namespace pvp {
 std::unique_ptr<INet> CreateNetForTest(uint32_t pingMs, uint32_t silenceMs, uint32_t handshakeMs);
+std::unique_ptr<INet> CreateInternetNetForTest(double checksPerSecond, int maxWrong, uint32_t handshakeMs);
 }
 using namespace pvp;
 using Clock = std::chrono::steady_clock;
@@ -57,18 +58,21 @@ static bool Connected(INet& a, INet& b, int ms = 8000) {
 static bool Talks(INet& a, INet& b, int count) {
     for (int i = 0; i < count; ++i) {
         Message m;
-        m.type = MsgType::Attack;
-        m.count = 1;
-        m.seq = uint32_t(i);
+        m.type = MsgType::Pool;
+        m.data = {uint8_t(i), uint8_t(i >> 8)};
         a.Send(m);
         b.Send(m);
     }
     int gotA = 0, gotB = 0;
     bool ordered = true;
+    const auto next = [](const Message& m, int& got) {
+        const int n = got++;
+        return m.type == MsgType::Pool && m.data == Bytes{uint8_t(n), uint8_t(n >> 8)};
+    };
     const bool all = WaitFor(15000, [&] {
         Message m;
-        while (a.Poll(m)) ordered &= m.seq == uint32_t(gotA++);
-        while (b.Poll(m)) ordered &= m.seq == uint32_t(gotB++);
+        while (a.Poll(m)) ordered &= next(m, gotA);
+        while (b.Poll(m)) ordered &= next(m, gotB);
         return gotA == count && gotB == count;
     });
     return all && ordered;
@@ -97,8 +101,11 @@ static uint16_t FreePort() {
     closesocket(RawListen(port));
     return port;
 }
-static SOCKET RawConnect(uint16_t port) {
+static SOCKET RawConnect(uint16_t port, int from = 1) {         // from 127.0.0.<from>
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in me = Local(0);
+    me.sin_addr.s_addr = htonl(0x7F000000u + uint32_t(from));
+    if (from != 1) bind(s, reinterpret_cast<sockaddr*>(&me), sizeof me);
     sockaddr_in a = Local(port);
     DWORD ms = 6000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof ms);
@@ -419,7 +426,7 @@ public:
         for (uint32_t i = 0; i < guessers + silent; ++i) threads_.emplace_back([=] {
             std::mt19937 rng(i + port * 1000u);
             SleepMs(int(rng() % uint32_t(pauseMs)));
-            while (!stop_) {
+            while (!stop_ && Clock::now() < end_) {
                 const auto next = Clock::now() + std::chrono::milliseconds(pauseMs);
                 SOCKET s = RawConnect(port);
                 if (s != INVALID_SOCKET && i < guessers && RawRead(s, kHello).size() == kHello) {
@@ -445,6 +452,7 @@ public:
     }
     std::atomic<int> checked{0};
 private:
+    const Clock::time_point end_ = Clock::now() + std::chrono::minutes(3);  // whatever happens
     std::atomic<bool> stop_{false};
     std::vector<std::thread> threads_;
 };
@@ -481,6 +489,158 @@ static void TestFlood(uint32_t guessers, uint32_t silent, int pauseMs) {
 }
 static void TestGuessFlood() { TestFlood(16, 0, 200); }
 static void TestHeavyFlood() { TestFlood(150, 50, 500); }         // more than the host keeps at once
+
+// ---------------------------------------------------------------- on the open internet
+// Whether the port is held by a host with a code. Asks from an address that no test counts.
+static bool Answers(uint16_t port) {
+    SOCKET s = RawConnect(port, 99);
+    if (s == INVALID_SOCKET) return false;
+    const bool heard = RawRead(s, kHello).size() == kHello;
+    closesocket(s);
+    return heard;
+}
+static std::unique_ptr<INet> Hosting(uint16_t port, double checksPerSecond = 0.25, int maxWrong = 200, uint32_t handshakeMs = 5000) {
+    auto n = CreateInternetNetForTest(checksPerSecond, maxWrong, handshakeMs);
+    CHECK(n->SetJoinCode(kCode) && n->Host(port) && WaitFor(5000, [&] { return Answers(port); }));
+    return n;
+}
+static void Drop(SOCKET s) {                        // at once, or many would linger and use up ports
+    const linger now{1, 0};
+    setsockopt(s, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&now), sizeof now);
+    closesocket(s);
+}
+// One wrong code. False if the host did not even listen.
+static bool Guess(uint16_t port, int from) {
+    static std::mt19937 rng(11);
+    SOCKET s = RawConnect(port, from);
+    if (s == INVALID_SOCKET) return false;
+    bool heard = RawRead(s, kHello).size() == kHello;
+    if (heard) { RawSend(s, FakeProof(rng)); heard = IsWrong(RawRead(s, 6)); }
+    Drop(s);
+    return heard;
+}
+static bool Joins(INet& host, uint16_t port, int ms = 8000) {
+    auto friendly = Net(kCode);
+    friendly->Join("127.0.0.1", port);
+    return Connected(host, *friendly, ms) && Talks(host, *friendly, 50);
+}
+
+static void TestNeedsCode() {
+    const uint16_t port = FreePort();
+    auto n = CreateInternetNetForTest(0.25, 200, 5000);
+    CHECK(!n->Host(port) && n->State() == NetState::Failed && !Answers(port));
+    CHECK(!n->SetJoinCode("K7PM") && !n->Host(port));
+    auto open = CreateNet();                        // what the mod uses: for other PCs unless it is told otherwise
+    CHECK(!open->Host(port) && open->State() == NetState::Failed && open->Error().find("needs a join code") != std::string::npos);
+    open->SetLocalOnly(true); open->SetLocalOnly(false); CHECK(!open->Host(port) && !Answers(port));
+    open->SetLocalOnly(true); CHECK(open->Host(port) && open->State() == NetState::Listening); open->Close();   // a tunnel on this PC
+    CHECK(n->SetJoinCode(kCode) && n->Host(port) && WaitFor(5000, [&] { return Answers(port); }));
+    CHECK(Joins(*n, port));
+    n->Close();
+    CHECK(!Answers(port) && n->Host(port) && WaitFor(6000, [&] { return Answers(port); }));  // the same port again
+    CHECK(Joins(*n, port));
+}
+
+static void TestPortAlone() {                       // the port is ours alone, or we do not host
+    uint16_t port;
+    SOCKET other = RawListen(port);
+    auto n = CreateInternetNetForTest(0.25, 200, 5000);
+    CHECK(n->SetJoinCode(kCode) && n->Host(port));
+    CHECK(WaitFor(8000, [&] { return n->State() == NetState::Failed; }));
+    CHECK(n->Error().find("already in use") != std::string::npos);
+    closesocket(other);
+    const uint16_t mine = FreePort();
+    auto host = Hosting(mine);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);       // tries to share it
+    BOOL on = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&on), sizeof on);
+    sockaddr_in a = Local(mine);
+    CHECK(bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0);
+    closesocket(s);
+}
+
+static void TestAtOnce() {
+    const uint16_t port = FreePort();
+    auto host = Hosting(port, 0.25, 200, 1500);
+    std::vector<SOCKET> silent;
+    int greeted = 0;
+    const auto t = Clock::now();
+    for (int i = 0; i < 20; ++i) silent.push_back(RawConnect(port, 2));
+    for (SOCKET s : silent) greeted += RawRead(s, kHello).size() == kHello;
+    CHECK(greeted == 4);
+    CHECK(RawRead(silent[0], 1).empty() && MsSince(t) < 4000);  // and the silent ones are sent away
+    for (SOCKET s : silent) closesocket(s);
+    CHECK(Joins(*host, port));
+}
+
+static void TestWrongTries() {
+    const uint16_t port = FreePort();
+    auto host = Hosting(port, 1000);                // only the limit for one address
+    int heard = 0;
+    for (int i = 0; i < 12; ++i) heard += Guess(port, 2);
+    CHECK(heard == 5);
+    CHECK(Guess(port, 3));                          // others are not affected
+    CHECK(host->State() == NetState::Listening && Joins(*host, port));
+}
+
+static void TestKnocks() {
+    const uint16_t port = FreePort();
+    auto host = Hosting(port);
+    int greeted = 0;
+    const auto t = Clock::now();
+    for (int i = 0; i < 80; ++i) {
+        SOCKET s = RawConnect(port, 2);
+        greeted += RawRead(s, 1).size() == 1;
+        Drop(s);
+        SleepMs(2);
+    }
+    CHECK(greeted >= 20 && greeted <= 31 + int(MsSince(t) / 500));
+    CHECK(Joins(*host, port));
+}
+
+static void TestTooMany() {
+    const uint16_t port = FreePort();
+    auto host = Hosting(port, 1000, 23);
+    int heard = 0;
+    for (int i = 0; host->State() == NetState::Listening && i < 60; ++i) heard += Guess(port, 2 + i / 5);
+    CHECK(WaitFor(2000, [&] { return host->State() == NetState::Failed; }) && heard >= 22 && heard <= 23);
+    CHECK(host->Error().find("Too many wrong codes") == 0);
+    const auto closed = [&] {
+        SOCKET s = RawConnect(port, 50);
+        const bool gone = s == INVALID_SOCKET || RawRead(s, 1).empty();
+        if (s != INVALID_SOCKET) closesocket(s);
+        return gone;
+    };
+    CHECK(closed());
+}
+
+// Two strangers who fire away don't keep the friend out. At most 900 attempts in 25 seconds.
+static void TestInternetFlood() {
+    const uint16_t port = FreePort();
+    auto host = Hosting(port);
+    std::atomic<bool> stop{false};
+    std::atomic<int> tried{0};
+    const auto end = Clock::now() + std::chrono::seconds(25);
+    std::vector<std::thread> threads;
+    for (int k = 0; k < 3; ++k) threads.emplace_back([&, k] {
+        std::mt19937 rng(static_cast<uint32_t>(k));
+        for (int i = 0; i < 300 && !stop && Clock::now() < end; ++i) {
+            SOCKET s = RawConnect(port, 2 + k % 2);
+            if (s != INVALID_SOCKET) {
+                if (RawRead(s, kHello).size() == kHello) { RawSend(s, FakeProof(rng)); RawRead(s, 6); }
+                Drop(s);
+            }
+            ++tried;
+            SleepMs(20);
+        }
+    });
+    SleepMs(2000);
+    const auto t = Clock::now();
+    CHECK(Joins(*host, port, 15000));
+    std::printf("  joined past %d attempts in %.0f ms\n", tried.load(), MsSince(t));
+    stop = true;
+    for (std::thread& th : threads) th.join();
+}
 
 static int Measure(int trials, int perMinute) {
     std::vector<double> times(size_t(trials), -1);
@@ -534,12 +694,20 @@ int main(int argc, char** argv) {
     WSADATA d;
     if (WSAStartup(MAKEWORD(2, 2), &d) != 0) return 2;
     if (argc == 4 && !std::strcmp(argv[1], "measure")) return Measure(std::max(1, std::atoi(argv[2])), std::max(1, std::atoi(argv[3])));
+    const Test internet[] = {{"needs code", TestNeedsCode}, {"alone", TestPortAlone}, {"at once", TestAtOnce}, {"wrong tries", TestWrongTries},
+                             {"knocks", TestKnocks}, {"too many", TestTooMany}, {"internet flood", TestInternetFlood}};
+    if (argc == 2) {                                         // one of these by name, or all of them
+        for (const Test& t : internet) if (!std::strcmp(argv[1], t.name) || !std::strcmp(argv[1], "internet")) Run(t);
+        std::printf("%d checks, %d failed\n", g_checks.load(), g_failed.load());
+        return g_failed ? 1 : 0;
+    }
     // The floods mostly wait for the limit, so they run next to the others.
     std::thread guess([] { Run({"guess flood", TestGuessFlood}); }), heavy([] { Run({"heavy flood", TestHeavyFlood}); });
     for (const Test& t : {Test{"codes", TestCodes}, {"right code", TestRightCode}, {"wrong or missing code", TestMismatches},
                           {"fake hosts", TestFakeHosts}, {"tunnel and replay", TestTunnelAndReplay}, {"garbage", TestGarbage},
                           {"silent strangers", TestSilentStrangers}, {"quick close", TestQuickClose}})
         Run(t);
+    for (const Test& t : internet) Run(t);
     guess.join();
     heavy.join();
     std::printf("%d checks, %d failed\n", g_checks.load(), g_failed.load());

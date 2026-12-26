@@ -1,13 +1,15 @@
 PRACTICE BOT
 
-PeggleBot plays against you, or with you in co-op, on your own PC.
+To play against the bot you don't need this program: click "Play the bot" in
+the Multiplayer menu. This one is for testing the connection too.
 
-1. Start Peggle with PeggleLauncher.
-2. In the Multiplayer menu, leave Code empty and the tunnel option off.
-   Choose Host. If Windows asks about the firewall, you can choose Cancel.
-3. Double-click PeggleBot. It joins your game.
-4. In Peggle, open a level, press F8 and choose Start.
+PeggleBot plays Duel and 8-ball pool against you, on your own PC. You host, and
+it joins like a friend would. You don't need ngrok for it.
 
-If you do use a join code, the bot needs it too. Open a command window in this
-folder and type: PeggleBot --code followed by the code.
-PeggleBot --help lists the other options.
+1. Start Peggle with PeggleLauncher and open the Multiplayer menu.
+2. Leave "Use ngrok" on and click Host. Peggle shows a 5-character code.
+3. Open a command window in this folder and type: PeggleBot --code
+   followed by a space and the code.
+4. In Peggle choose Duel or 8-ball pool, then "Ready to play".
+
+PeggleBot --help lists the other options. Ctrl+C stops it.
